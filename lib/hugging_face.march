@@ -1,0 +1,168 @@
+mod HuggingFace do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Decoder
+  import DistilBert
+  import HfCatalog
+  import MiniLm
+  import Reranker
+
+  type Options = { cache_dir: String, offline: Bool, variant: Option(String) }
+  type Model = Embedder(MiniLm.Model) | Classifier(DistilBert.Model)
+    | PassageReranker(Reranker.Model) | TextGenerator(Decoder.Model)
+
+  pfn process_result(result: Process.ProcessResult, command: String): Result(String, String) do
+    if Process.exit_code(result) == 0 do
+      Ok(Process.stdout(result))
+    else
+      Err(command ++ " failed: " ++ String.trim(Process.stderr(result)))
+    end
+  end
+
+  pfn run(command: String, args: List(String)): Result(String, String) do
+    let? result = Result.map_err(Process.run(command, args), Authority.describe)
+    let? completed = result
+    process_result(completed, command)
+  end
+
+  pfn checksum(path: String): Result(String, String) do
+    let? _ = Result.map_err(Authority.check("IO.FileRead", path), Authority.describe)
+    let? attempt = Result.map_err(Process.run("sha256sum", ["--", path]), Authority.describe)
+    let? output = match attempt do
+      Ok(result) -> process_result(result, "sha256sum")
+      Err(_) -> run("shasum", ["-a", "256", "--", path])
+    end
+    -- Both utilities prefix a backslash when they escape an unusual filename.
+    let start = if String.starts_with(output, "\\") do 1 else 0 end
+    if String.byte_size(output) < start + 64 do
+      Err("Invalid SHA-256 output for " ++ path)
+    else
+      Ok(String.slice_bytes(output, start, 64))
+    end
+  end
+
+  pfn file_result(result, message: String): Result(Unit, String) do
+    match result do
+      Err(denied) -> Err(Authority.describe(denied))
+      Ok(Err(_)) -> Err(message)
+      Ok(Ok(_)) -> Ok(())
+    end
+  end
+
+  pfn problem(directory: String, asset: HfCatalog.Asset): Result(Option((HfCatalog.Asset, String)), String) do
+    let path = Path.join(directory, asset.name)
+    let? exists = Result.map_err(File.exists(path), Authority.describe)
+    if exists do
+      let? actual = checksum(path)
+      if actual == asset.sha256 do Ok(None) else Ok(Some((asset, "checksum mismatch"))) end
+    else
+      Ok(Some((asset, "missing")))
+    end
+  end
+
+  pfn fetch_asset(directory: String, asset: HfCatalog.Asset): Result(Unit, String) do
+    let path = Path.join(directory, asset.name)
+    let? _ = Result.map_err(Authority.check("IO.FileWrite", path), Authority.describe)
+    let? created = run("mktemp", [Path.join(directory, "." ++ asset.name ++ ".XXXXXXXX")])
+    let staging = String.trim(created)
+    let result = do
+      let? _ = run("curl", ["--disable", "--proto", "=https", "--proto-redir", "=https",
+                            "--fail", "--location", "--silent", "--show-error", "--retry", "2",
+                            "--connect-timeout", "15", "--output", staging, "--", asset.url])
+      let? actual = checksum(staging)
+      if actual == asset.sha256 do
+        file_result(File.rename(staging, path), "Could not install verified Hub file " ++ path)
+      else
+        Err("Hugging Face download failed SHA-256 verification for " ++ asset.name)
+      end
+    end
+    match result do
+      Ok(_) -> Ok(())
+      Err(message) ->
+        let _ = File.delete(staging)
+        Err(message)
+    end
+  end
+
+  pfn complete(directory: String, files: List(HfCatalog.Asset)): Result(String, String) do
+    match files do
+      Nil -> Ok(directory)
+      Cons(asset, rest) ->
+        let? _ = fetch_asset(directory, asset)
+        complete(directory, rest)
+    end
+  end
+
+  pfn forge_offline(): Result(Bool, String) do
+    let? setting = Result.map_err(Process.env("FORGE_OFFLINE"), Authority.describe)
+    -- Match Forge's interpretation of its offline environment variable.
+    match String.to_lowercase(String.trim(Option.unwrap_or(setting, ""))) do
+      "" | "0" | "false" | "no" | "off" -> Ok(false)
+      _ -> Ok(true)
+    end
+  end
+
+  pfn ensure(entry: HfCatalog.Entry, options: Options): Result(String, String) do
+    if options.cache_dir == "" do
+      Err("Hugging Face cache directory must be nonempty")
+    else
+      let? cache = if Path.is_absolute(options.cache_dir) do
+        Ok(options.cache_dir)
+      else
+        Result.map(Result.map_err(Process.cwd(), Authority.describe), fn cwd -> Path.join(cwd, options.cache_dir))
+      end
+      let directory = HfCatalog.snapshot_path(cache, entry)
+      let? checked = Result.collect(List.map(entry.assets, fn asset -> problem(directory, asset)))
+      let problems = List.filter_map(checked, fn issue -> issue)
+      match problems do
+        Nil -> Ok(directory)
+        _ ->
+          let? offline = if options.offline do Ok(true) else forge_offline() end
+          if offline do
+            let details = List.map(problems, fn issue ->
+              let (asset, message) = issue
+              asset.name ++ " (" ++ message ++ ")")
+            Err("Offline Hugging Face snapshot is incomplete at " ++ directory ++ ": " ++ String.join(details, ", "))
+          else
+            let? _ = file_result(Dir.mkdir_p(directory), "Could not create Hugging Face cache " ++ directory)
+            let files = List.map(problems, fn issue ->
+              let (asset, _) = issue
+              asset)
+            complete(directory, files)
+          end
+      end
+    end
+  end
+
+  doc """Fetch and verify a pinned model snapshot and return its local directory."""
+  fn prepare(model_id: String, options: Options): Result(String, String) do
+    let? entry = HfCatalog.find(model_id, options.variant)
+    ensure(entry, options)
+  end
+
+  doc """
+  Load the pinned model and variant for a Hugging Face repository ID.
+  Offline mode accepts only a complete, verified snapshot in the local cache.
+  """
+  fn load(model_id: String, options: Options): Result(Model, String) do
+    let? entry = HfCatalog.find(model_id, options.variant)
+    let? directory = ensure(entry, options)
+    match entry.loader do
+      HfCatalog.MiniLmEncoder -> Result.map(MiniLm.load(directory), fn model -> Embedder(model))
+      HfCatalog.BgeEncoder -> Result.map(MiniLm.load_bge(directory), fn model -> Embedder(model))
+      HfCatalog.E5Encoder -> Result.map(MiniLm.load_e5(directory), fn model -> Embedder(model))
+      HfCatalog.DistilBertClassifier -> Result.map(DistilBert.load(directory), fn model -> Classifier(model))
+      HfCatalog.CrossEncoder -> Result.map(Reranker.load(directory), fn model -> PassageReranker(model))
+      HfCatalog.Qwen3Decoder -> Result.map(Decoder.load(Decoder.Qwen3, directory), fn model -> TextGenerator(model))
+      HfCatalog.Qwen25Decoder -> Result.map(Decoder.load(Decoder.Qwen25, directory), fn model -> TextGenerator(model))
+      HfCatalog.SmolLm2Decoder -> Result.map(Decoder.load(Decoder.SmolLM2, directory), fn model -> TextGenerator(model))
+      HfCatalog.QwenGguf(name) ->
+        Result.map(Decoder.load_qwen_gguf(Path.join(directory, name), Path.join(directory, "tokenizer.json")),
+                   fn model -> TextGenerator(model))
+    end
+  end
+end

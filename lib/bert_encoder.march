@@ -1,0 +1,185 @@
+mod BertEncoder do
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Fp32Kernels
+  import Nn
+  import SafeTensors
+  import TensorCpu
+
+  type Linear(w) = { weight: w, bias: NativeF32Arr }
+  type Norm = { scale: NativeF32Arr, bias: NativeF32Arr }
+  type Layer(w) = EncoderLayer({
+    query: Linear(w),
+    key: Linear(w),
+    value: Linear(w),
+    attention_output: Linear(w),
+    attention_norm: Norm,
+    expand: Linear(w),
+    project: Linear(w),
+    output_norm: Norm
+  })
+  type Embeddings = {
+    words: NativeF32Arr,
+    positions: NativeF32Arr,
+    token_types: Option(NativeF32Arr),
+    norm: Norm,
+    hidden: Int,
+    heads: Int,
+    max_tokens: Int
+  }
+
+  extern "march_ml" : Cap(Ffi) do
+    fn embeddings_native(ids: List(Int), segment_ids: List(Int), words: NativeF32Arr, positions: NativeF32Arr,
+                         token_types: Option(NativeF32Arr), hidden: Int): Result(NativeF32Arr, String)
+      = "march_ml_encoder_embeddings"
+  end
+
+  fn read_linear(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
+                 name: String, input: Int, output: Int): Result(Linear(w), String) do
+    let? stored = SafeTensors.f32(archive, name ++ ".weight", [output, input])
+    let? weight = load_weights(stored, output, input)
+    let? bias = SafeTensors.f32(archive, name ++ ".bias", [output])
+    Ok({ weight: weight, bias: bias })
+  end
+
+  fn read_norm(archive: SafeTensors.Archive, name: String, hidden: Int): Result(Norm, String) do
+    let? scale = SafeTensors.f32(archive, name ++ ".weight", [hidden])
+    let? bias = SafeTensors.f32(archive, name ++ ".bias", [hidden])
+    Ok({ scale: scale, bias: bias })
+  end
+
+  pfn read_minilm_layer(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
+                        prefix: String): Result(Layer(w), String) do
+    let? query = read_linear(archive, load_weights, prefix ++ ".attention.self.query", 384, 384)
+    let? key = read_linear(archive, load_weights, prefix ++ ".attention.self.key", 384, 384)
+    let? value = read_linear(archive, load_weights, prefix ++ ".attention.self.value", 384, 384)
+    let? output = read_linear(archive, load_weights, prefix ++ ".attention.output.dense", 384, 384)
+    let? attn_norm = read_norm(archive, prefix ++ ".attention.output.LayerNorm", 384)
+    let? expand = read_linear(archive, load_weights, prefix ++ ".intermediate.dense", 384, 1536)
+    let? project = read_linear(archive, load_weights, prefix ++ ".output.dense", 1536, 384)
+    let? output_norm = read_norm(archive, prefix ++ ".output.LayerNorm", 384)
+    Ok(EncoderLayer({ query: query, key: key, value: value, attention_output: output,
+                      attention_norm: attn_norm, expand: expand, project: project, output_norm: output_norm }))
+  end
+
+  pfn read_minilm_layers(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
+                         prefix: String, layer_count: Int, index: Int, layers: List(Layer(w)))
+      : Result(List(Layer(w)), String) do
+    if index == layer_count do
+      Ok(List.reverse(layers))
+    else
+      let? layer = read_minilm_layer(archive, load_weights, prefix ++ int_to_string(index))
+      read_minilm_layers(archive, load_weights, prefix, layer_count, index + 1, Cons(layer, layers))
+    end
+  end
+
+  fn read_minilm(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
+                 prefix: String, layer_count: Int, max_tokens: Int): Result((Embeddings, List(Layer(w))), String) do
+    let? words = SafeTensors.f32(archive, prefix ++ "embeddings.word_embeddings.weight", [30522, 384])
+    let? positions = SafeTensors.f32(archive, prefix ++ "embeddings.position_embeddings.weight", [512, 384])
+    let? token_types = SafeTensors.f32(archive, prefix ++ "embeddings.token_type_embeddings.weight", [2, 384])
+    let? norm = read_norm(archive, prefix ++ "embeddings.LayerNorm", 384)
+    let? layers = read_minilm_layers(archive, load_weights, prefix ++ "encoder.layer.", layer_count, 0, [])
+    let inputs = { words: words, positions: positions, token_types: Some(token_types), norm: norm,
+                   hidden: 384, heads: 12, max_tokens: max_tokens }
+    Ok((inputs, layers))
+  end
+
+  fn cpu_weights(values: NativeF32Arr, rows: Int, cols: Int): Result(TensorCpu.F32Matrix, String) do
+    TensorCpu.from_f32(rows, cols, values)
+  end
+
+  pfn cpu_projection(x: NativeF32Arr, tokens: Int, weights: TensorCpu.F32Matrix): Result(NativeF32Arr, String) do
+    let (_, input) = TensorCpu.shape(weights)
+    let? x_matrix = TensorCpu.from_f32(tokens, input, x)
+    Result.map(Nn.linear_forward(x_matrix, weights, None), TensorCpu.data_f32)
+  end
+
+  fn cpu_projections(x: NativeF32Arr, tokens: Int,
+                     weights: List(TensorCpu.F32Matrix)): Result(List(NativeF32Arr), String) do
+    Result.collect(List.map(weights, fn weight -> cpu_projection(x, tokens, weight)))
+  end
+
+  pfn apply_bias(projected: NativeF32Arr, bias: NativeF32Arr, tokens: Int, gelu: Bool)
+      : Result(NativeF32Arr, String) do
+    if NativeArray.length_f32(projected) == tokens * NativeArray.length_f32(bias) do
+      Fp32Kernels.add_bias(projected, bias, gelu)
+    else
+      Err("projection backend returned the wrong matrix shape")
+    end
+  end
+
+  fn project_linear(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String),
+                    x: NativeF32Arr, tokens: Int, layer: Linear(w), gelu: Bool): Result(NativeF32Arr, String) do
+    let? result = project(x, tokens, [layer.weight])
+    match result do
+      Cons(projected, Nil) -> apply_bias(projected, layer.bias, tokens, gelu)
+      _ -> Err("projection backend returned the wrong number of outputs")
+    end
+  end
+
+  pfn project_qkv(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String),
+                  x: NativeF32Arr, tokens: Int, query: Linear(w), key: Linear(w), value: Linear(w))
+      : Result((NativeF32Arr, NativeF32Arr, NativeF32Arr), String) do
+    let? outputs = project(x, tokens, [query.weight, key.weight, value.weight])
+    match outputs do
+      Cons(q, Cons(k, Cons(v, Nil))) ->
+        let? q_biased = apply_bias(q, query.bias, tokens, false)
+        let? k_biased = apply_bias(k, key.bias, tokens, false)
+        let? v_biased = apply_bias(v, value.bias, tokens, false)
+        Ok((q_biased, k_biased, v_biased))
+      _ -> Err("projection backend returned the wrong number of outputs")
+    end
+  end
+
+  pfn forward_layer(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String),
+                    x: NativeF32Arr, tokens: Int, hidden: Int, heads: Int, layer: Layer(w))
+      : Result(NativeF32Arr, String) do
+    match layer do
+      EncoderLayer(weights) ->
+        let? (q, k, v) = project_qkv(project, x, tokens, weights.query, weights.key, weights.value)
+        let? context = Nn.encoder_attention(q, k, v, hidden, heads)
+        let? projected = project_linear(project, context, tokens, weights.attention_output, false)
+        let? attn = Nn.layer_norm(projected, Some(x), weights.attention_norm.scale, weights.attention_norm.bias)
+        let? expanded = project_linear(project, attn, tokens, weights.expand, true)
+        let? output = project_linear(project, expanded, tokens, weights.project, false)
+        Nn.layer_norm(output, Some(attn), weights.output_norm.scale, weights.output_norm.bias)
+    end
+  end
+
+  pfn forward(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String),
+              x: NativeF32Arr, tokens: Int, hidden: Int, heads: Int, layers: List(Layer(w)))
+      : Result(NativeF32Arr, String) do
+    match layers do
+      Nil -> Ok(x)
+      Cons(layer, rest) ->
+        let? next = forward_layer(project, x, tokens, hidden, heads, layer)
+        forward(project, next, tokens, hidden, heads, rest)
+    end
+  end
+
+  fn encode_with_token_types(inputs: Embeddings, ids: List(Int), segment_ids: List(Int), layers: List(Layer(w)),
+                             project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
+      : Result(NativeF32Arr, String) do
+    let tokens = List.length(ids)
+    if tokens <= 0 || tokens > inputs.max_tokens do
+      Err("expected between 1 and " ++ int_to_string(inputs.max_tokens) ++ " token IDs")
+    else
+      let? x = embeddings_native(ids, segment_ids, inputs.words, inputs.positions, inputs.token_types, inputs.hidden)
+      let? initial = Nn.layer_norm(x, None, inputs.norm.scale, inputs.norm.bias)
+      forward(project, initial, tokens, inputs.hidden, inputs.heads, layers)
+    end
+  end
+
+  fn encode(inputs: Embeddings, ids: List(Int), layers: List(Layer(w)),
+            project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
+      : Result(NativeF32Arr, String) do
+    encode_with_token_types(inputs, ids, [], layers, project)
+  end
+
+  fn first_token(encoded: NativeF32Arr, hidden: Int): NativeF32Arr do
+    NativeArray.from_list_f32(
+      List.map(List.range(0, hidden), fn i -> NativeArray.get_f32(encoded, i)))
+  end
+end

@@ -1,0 +1,172 @@
+mod CheckpointTest do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Autodiff
+  import Checkpoint
+  import TensorCpu
+  import Train
+
+  pfn require(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn require_io(result) do
+    match Authority.must(result) do
+      Ok(value) -> value
+      Err(_) -> panic("checkpoint fixture I/O failed")
+    end
+  end
+
+  pfn directory(label: String): String do
+    let folder = ".march/checkpoint-test-" ++ int_to_string(Authority.must(System.pid())) ++ "-" ++ label
+    let _ = require_io(Dir.mkdir(folder))
+    folder
+  end
+
+  pfn matrix(rows: Int, cols: Int, entries: List(Float)): TensorCpu.F32Matrix do
+    require(TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(entries)))
+  end
+
+  pfn initial(): Map(String, TensorCpu.F32Matrix) do
+    Map.from_list_string([
+      ("head.weight", matrix(2, 1, [0.25, -0.25])),
+      ("head.bias", matrix(1, 2, [0.125, -0.125]))
+    ])
+  end
+
+  pfn expected_shapes(): Map(String, (Int, Int)) do
+    Map.from_list_string([("head.weight", (2, 1)), ("head.bias", (1, 2))])
+  end
+
+  pfn step(parameters: Map(String, TensorCpu.F32Matrix), rate: Float): Map(String, TensorCpu.F32Matrix) do
+    let x = matrix(2, 1, [-1.0, 2.0])
+    let graph = [Autodiff.Constant(x), Autodiff.Parameter("head.weight"), Autodiff.Parameter("head.bias"),
+                 Autodiff.Linear(0, 1, Some(2)), Autodiff.CrossEntropy(3, [0, 1])]
+    let (_, gradients) = require(Autodiff.value_and_grad(graph, parameters))
+    Map.from_list_string(List.map(Map.to_list(parameters), fn entry ->
+      let (name, value) = entry
+      match Map.get(gradients, name, Map.str_cmp) do
+        Some(gradient) -> (name, require(Train.sgd(value, gradient, rate)))
+        None -> panic("missing gradient for " ++ name)
+      end))
+  end
+
+  pfn entries(parameters: Map(String, TensorCpu.F32Matrix), name: String): List(Float) do
+    match Map.get(parameters, name, Map.str_cmp) do
+      Some(value) -> NativeArray.to_list_f32(TensorCpu.data_f32(value))
+      None -> panic("missing checkpoint parameter " ++ name)
+    end
+  end
+
+  test "a restored checkpoint gives the identical next SGD update" do
+    let folder = directory("resume")
+    let path = folder ++ "/training.safetensors"
+    let rate = 0.12345678901234567
+    let first = step(initial(), rate)
+    let state = { step: 1, optimizer: Checkpoint.Sgd(rate), parameters: first }
+    require(Checkpoint.save(path, state))
+    let resumed = require(Checkpoint.load(path, expected_shapes()))
+    assert resumed.step == 1
+    match resumed.optimizer do
+      Checkpoint.Sgd(restored_rate) ->
+        assert restored_rate == rate
+        let resumed_next = step(resumed.parameters, restored_rate)
+        let next = step(first, rate)
+        assert entries(resumed_next, "head.weight") == entries(next, "head.weight")
+        assert entries(resumed_next, "head.bias") == entries(next, "head.bias")
+    end
+    let _ = require_io(File.delete(path))
+    let _ = require_io(Dir.rmdir(folder))
+    ()
+  end
+
+  test "checkpoint bytes are deterministic and round trip empty and quoted parameter names" do
+    let folder = directory("order")
+    let a = folder ++ "/a.safetensors"
+    let b = folder ++ "/b.safetensors"
+    let named = [("empty", matrix(0, 2, [])), ("w\"é", matrix(1, 2, [1.0, -2.0]))]
+    let opt = Checkpoint.Sgd(0.5)
+    require(Checkpoint.save(a, { step: 7, optimizer: opt, parameters: Map.from_list_string(named) }))
+    require(Checkpoint.save(b, { step: 7, optimizer: opt, parameters: Map.from_list_string(List.reverse(named)) }))
+    assert require_io(File.read(a)) == require_io(File.read(b))
+    let restored = require(Checkpoint.load(a, Map.from_list_string([("w\"é", (1, 2)), ("empty", (0, 2))])))
+    assert entries(restored.parameters, "w\"é") == [1.0, -2.0]
+    assert entries(restored.parameters, "empty") == []
+    let _ = require_io(File.delete(a))
+    let _ = require_io(File.delete(b))
+    let _ = require_io(Dir.rmdir(folder))
+    ()
+  end
+
+  test "checkpoint load rejects missing or extra names and incorrect shapes" do
+    let folder = directory("schema")
+    let path = folder ++ "/training.safetensors"
+    let shapes = expected_shapes()
+    require(Checkpoint.save(path, { step: 0, optimizer: Checkpoint.Sgd(0.5), parameters: initial() }))
+    assert Result.is_err(Checkpoint.load(path, Map.insert(shapes, "missing", (1, 1), Map.str_cmp)))
+    assert Result.is_err(Checkpoint.load(path, Map.remove(shapes, "head.bias", Map.str_cmp)))
+    assert Result.is_err(Checkpoint.load(path, Map.insert(shapes, "head.weight", (1, 2), Map.str_cmp)))
+    let _ = require_io(File.delete(path))
+    let _ = require_io(Dir.rmdir(folder))
+    ()
+  end
+
+  test "checkpoint load rejects a truncated payload and unsupported metadata" do
+    let folder = directory("corrupt")
+    let path = folder ++ "/training.safetensors"
+    require(Checkpoint.save(path, { step: 123456789, optimizer: Checkpoint.Sgd(0.5), parameters: initial() }))
+    let contents = require_io(File.read(path))
+    let _ = require_io(File.write(path, String.slice_bytes(contents, 0, String.byte_size(contents) - 1)))
+    assert Result.is_err(Checkpoint.load(path, expected_shapes()))
+    let wrong_version = String.replace(contents, "\"format_version\":\"1\"", "\"format_version\":\"9\"")
+    assert wrong_version != contents
+    let _ = require_io(File.write(path, wrong_version))
+    assert Result.is_err(Checkpoint.load(path, expected_shapes()))
+    let wrong_optimizer = String.replace(contents, "\"optimizer\":\"sgd\"", "\"optimizer\":\"xyz\"")
+    assert wrong_optimizer != contents
+    let _ = require_io(File.write(path, wrong_optimizer))
+    assert Result.is_err(Checkpoint.load(path, expected_shapes()))
+    let wrong_step = String.replace(contents, "\"step\":\"123456789\"", "\"step\":\"12\\u0000x\"")
+    assert wrong_step != contents
+    let _ = require_io(File.write(path, wrong_step))
+    assert Result.is_err(Checkpoint.load(path, expected_shapes()))
+    let _ = require_io(File.delete(path))
+    let _ = require_io(Dir.rmdir(folder))
+    ()
+  end
+
+  test "invalid state leaves the last checkpoint intact and failed rename cleans up" do
+    let folder = directory("atomic")
+    let path = folder ++ "/training.safetensors"
+    let existing_directory = folder ++ "/target"
+    let good = { step: 1, optimizer: Checkpoint.Sgd(0.5), parameters: initial() }
+    require(Checkpoint.save(path, good))
+    let contents = require_io(File.read(path))
+    let invalid = Map.insert(initial(), "bad", matrix(1, 1, [float_nan()]), Map.str_cmp)
+    let reserved = Map.insert(initial(), "__metadata__", matrix(1, 1, [0.0]), Map.str_cmp)
+    let bad_utf8 = Map.insert(initial(), String.slice_bytes("é", 0, 1), matrix(1, 1, [0.0]), Map.str_cmp)
+    assert Result.is_err(Checkpoint.save(path, { step: -1, optimizer: good.optimizer, parameters: initial() }))
+    assert Result.is_err(Checkpoint.save(path, { step: 2, optimizer: Checkpoint.Sgd(float_infinity()), parameters: initial() }))
+    assert Result.is_err(Checkpoint.save(path, { step: 2, optimizer: good.optimizer, parameters: invalid }))
+    assert Result.is_err(Checkpoint.save(path, { step: 2, optimizer: good.optimizer, parameters: reserved }))
+    assert Result.is_err(Checkpoint.save(path, { step: 2, optimizer: good.optimizer, parameters: bad_utf8 }))
+    assert require_io(File.read(path)) == contents
+    let _ = require_io(Dir.mkdir(existing_directory))
+    assert Result.is_err(Checkpoint.save(existing_directory, good))
+    require(Checkpoint.save(path, { step: 2, optimizer: good.optimizer, parameters: initial() }))
+    let replaced = require(Checkpoint.load(path, expected_shapes()))
+    assert replaced.step == 2
+    assert require_io(Dir.list(folder)) == ["target", "training.safetensors"]
+    let _ = require_io(Dir.rmdir(existing_directory))
+    let _ = require_io(File.delete(path))
+    let _ = require_io(Dir.rmdir(folder))
+    ()
+  end
+end

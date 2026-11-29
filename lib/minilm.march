@@ -1,0 +1,114 @@
+mod MiniLm do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  use BertEncoder
+  import HfTokenizer
+  import SafeTensors
+
+  type Inputs = {
+    tokenizer: HfTokenizer.Tokenizer,
+    embeddings: Embeddings,
+    cls_pooling: Bool
+  }
+  opaque type Prepared(w) = PreparedModel(Inputs, List(BertEncoder.Layer(w)))
+  opaque type Model = Loaded(Prepared(TensorCpu.F32Matrix))
+  opaque type FrozenPrefix = Frozen(Inputs, List(BertEncoder.Layer(TensorCpu.F32Matrix)))
+
+  extern "march_ml" : Cap(Ffi) do
+    fn minilm_pool_native(x: NativeF32Arr, cls_pooling: Bool): Result(NativeF32Arr, String)
+      = "march_ml_pool"
+  end
+
+  pfn load_encoder(directory: String, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
+                   layer_count: Int, max_tokens: Int, cls_pooling: Bool)
+      : Result(Prepared(w), String) do
+    let? tokenizer = HfTokenizer.load_with_limit(Path.join(directory, "tokenizer.json"), max_tokens)
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    let? (embeddings, layers) = BertEncoder.read_minilm(archive, load_weights, "", layer_count, max_tokens)
+    Ok(PreparedModel({ tokenizer: tokenizer, embeddings: embeddings, cls_pooling: cls_pooling }, layers))
+  end
+
+  doc """Load MiniLM encoder weights in output-by-input order through a caller-supplied loader."""
+  fn load_prepared(directory: String, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String))
+      : Result(Prepared(w), String) do
+    load_encoder(directory, load_weights, 6, 256, false)
+  end
+
+  fn load(directory: String): Result(Model, String) do
+    let? prepared = load_prepared(directory, BertEncoder.cpu_weights)
+    Ok(Loaded(prepared))
+  end
+
+  doc """Load BAAI/bge-small-en-v1.5 with a 512-token limit and normalized CLS pooling."""
+  fn load_bge(directory: String): Result(Model, String) do
+    let? prepared = load_encoder(directory, BertEncoder.cpu_weights, 12, 512, true)
+    Ok(Loaded(prepared))
+  end
+
+  doc """Load intfloat/e5-small-v2 with normalized mean pooling and a 512-token limit."""
+  fn load_e5(directory: String): Result(Model, String) do
+    let? prepared = load_encoder(directory, BertEncoder.cpu_weights, 12, 512, false)
+    Ok(Loaded(prepared))
+  end
+
+  fn prepared_token_ids(model: Prepared(w), text: String): Result(List(Int), String) do
+    match model do
+      PreparedModel(inputs, _) -> HfTokenizer.encode(inputs.tokenizer, text)
+    end
+  end
+
+  doc """
+  Run the encoder using a caller-supplied projection. Each group receives a
+  shared token-by-input activation array and returns one output per weight.
+  """
+  fn embed_prepared_tokens(model: Prepared(w), ids: List(Int),
+                           project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
+      : Result(NativeF32Arr, String) do
+    match model do
+      PreparedModel(inputs, layers) ->
+        let? encoded = BertEncoder.encode(inputs.embeddings, ids, layers, project)
+        minilm_pool_native(encoded, inputs.cls_pooling)
+    end
+  end
+
+  fn token_ids(model: Model, text: String): Result(List(Int), String) do
+    match model do
+      Loaded(prepared) -> prepared_token_ids(prepared, text)
+    end
+  end
+
+  fn embed_tokens(model: Model, ids: List(Int)): Result(NativeF32Arr, String) do
+    match model do
+      Loaded(prepared) -> embed_prepared_tokens(prepared, ids, BertEncoder.cpu_projections)
+    end
+  end
+
+  fn embed(model: Model, text: String): Result(NativeF32Arr, String) do
+    let? ids = token_ids(model, text)
+    embed_tokens(model, ids)
+  end
+
+  doc """Split the six-layer mean-pooling MiniLM model into a frozen prefix and its final trainable encoder block."""
+  fn split_last_block(model: Model): Result((FrozenPrefix, BertEncoder.Layer(TensorCpu.F32Matrix)), String) do
+    match model do
+      Loaded(PreparedModel(inputs, layers)) ->
+        match List.reverse(layers) do
+          Cons(last, rest) when !inputs.cls_pooling && List.length(rest) == 5 ->
+            Ok((Frozen(inputs, List.reverse(rest)), last))
+          _ -> Err("Fine-tuning needs the six-layer mean-pooling MiniLM model")
+        end
+    end
+  end
+
+  doc """Tokenize one unpadded input and return the token-major activations entering MiniLM's last block."""
+  fn frozen_features(prefix: FrozenPrefix, text: String): Result(TensorCpu.F32Matrix, String) do
+    match prefix do
+      Frozen(inputs, layers) ->
+        let? ids = HfTokenizer.encode(inputs.tokenizer, text)
+        let? data = BertEncoder.encode(inputs.embeddings, ids, layers, BertEncoder.cpu_projections)
+        TensorCpu.from_f32(List.length(ids), inputs.embeddings.hidden, data)
+    end
+  end
+end

@@ -1,0 +1,51 @@
+mod Reranker do
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  use BertEncoder
+  import HfTokenizer
+  import SafeTensors
+  import TensorCpu
+
+  type RankedPassage = { passage: String, score: Float }
+  opaque type Model = Loaded({
+    tokenizer: HfTokenizer.Tokenizer,
+    embeddings: Embeddings,
+    layers: List(BertEncoder.Layer(TensorCpu.F32Matrix)),
+    pooler: Linear(TensorCpu.F32Matrix),
+    classifier: Linear(TensorCpu.F32Matrix)
+  })
+
+  doc """Load the MS MARCO MiniLM-L6-v2 cross-encoder from local Hugging Face files."""
+  fn load(directory: String): Result(Model, String) do
+    let? tokenizer = HfTokenizer.load_with_limit(Path.join(directory, "tokenizer.json"), 512)
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    let? (embeddings, layers) = BertEncoder.read_minilm(archive, BertEncoder.cpu_weights, "bert.", 6, 512)
+    let? pooler = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, "bert.pooler.dense", 384, 384)
+    let? classifier = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, "classifier", 384, 1)
+    Ok(Loaded({ tokenizer: tokenizer, embeddings: embeddings, layers: layers,
+                pooler: pooler, classifier: classifier }))
+  end
+
+  doc """Return a raw relevance logit for one query and passage."""
+  fn score(model: Model, query: String, passage: String): Result(Float, String) do
+    match model do
+      Loaded(m) ->
+        let? (ids, type_ids) = HfTokenizer.encode_pair(m.tokenizer, query, passage)
+        let? encoded = BertEncoder.encode_with_token_types(m.embeddings, ids, type_ids, m.layers,
+                                                          BertEncoder.cpu_projections)
+        let first = BertEncoder.first_token(encoded, m.embeddings.hidden)
+        let? pooled = BertEncoder.project_linear(BertEncoder.cpu_projections, first, 1, m.pooler, false)
+        let activated = NativeArray.map_f32(pooled, Math.tanh)
+        let? logit = BertEncoder.project_linear(BertEncoder.cpu_projections, activated, 1, m.classifier, false)
+        Ok(NativeArray.get_f32(logit, 0))
+    end
+  end
+
+  doc """Sort passages by descending relevance, preserving input order for ties."""
+  fn rerank(model: Model, query: String, passages: List(String)): Result(List(RankedPassage), String) do
+    let? scored = Result.collect(List.map(passages, fn passage ->
+      Result.map(score(model, query, passage), fn value -> { passage: passage, score: value })))
+    Ok(List.sort_by(scored, fn (a, b) -> a.score >= b.score))
+  end
+end

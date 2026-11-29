@@ -1,0 +1,36 @@
+mod Classify do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import DistilBert
+
+  pfn classify(directory: String, text: String): Result(String, String) do
+    let? model = DistilBert.load(directory)
+    let? ids = DistilBert.token_ids(model, text)
+    let? prediction = DistilBert.classify_tokens(model, ids)
+    Ok(Json.to_string(Json.encode_object([
+      ("token_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+      ("label", Json.encode_string(DistilBert.label_name(prediction.label))),
+      ("score", Json.encode_number(prediction.score)),
+      ("logits", Json.encode_array(List.map([prediction.negative_logit, prediction.positive_logit], Json.encode_number)))
+    ])))
+  end
+
+  fn main(): Unit do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons(directory, Cons(text, Nil))) ->
+        match classify(directory, text) do
+          Ok(json) -> Authority.must(println(json))
+          Err(error) ->
+            println(error)
+            Authority.must(System.exit(1))
+        end
+      _ ->
+        println("Usage: classify MODEL_DIR TEXT")
+        Authority.must(System.exit(2))
+    end
+  end
+end

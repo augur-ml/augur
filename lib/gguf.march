@@ -1,0 +1,128 @@
+mod Gguf do
+
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+
+  ptype TensorEntry = {
+    count : Int,
+    dtype : Int,
+    name : String,
+    offset : Int,
+    shape : List(Int)
+  }
+
+  opaque type Archive = GgufArchive(String, Map(String, TensorEntry))
+  opaque type PackedMatrix = Packed(String, Int, Int, Int, Int)
+
+  extern "march_ml_gguf" : Cap(Ffi) do
+    blocking fn gguf_index_native(data : String) : Result(List(TensorEntry), String) = "march_ml_gguf_index"
+    blocking fn gguf_decode_native(data : String, offset : Int, count : Int, dtype : Int) : Result(NativeF32Arr, String) = "march_ml_gguf_decode"
+    blocking fn gguf_matmul_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
+                                  input : NativeF32Arr) : Result(NativeF32Arr, String) = "march_ml_gguf_matrix_matmul"
+    fn gguf_gather_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
+                          ids : List(Int)) : Result(NativeF32Arr, String) = "march_ml_gguf_matrix_gather"
+    blocking fn gguf_argmax_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
+                                  input : NativeF32Arr) : Result(Int, String) = "march_ml_gguf_matrix_argmax"
+  end
+
+  pfn index(entries : List(TensorEntry), tensors : Map(String, TensorEntry)) : Map(String, TensorEntry) do
+    match entries do
+    Nil -> tensors
+    Cons(entry, rest) -> index(rest, Map.insert(tensors, entry.name, entry, Map.str_cmp))
+    end
+  end
+
+  pfn parse(data : String) : Result(Archive, String) do
+    let? entries = gguf_index_native(data)
+    Ok(GgufArchive(data, index(entries, Map.empty())))
+  end
+
+  doc """
+  Read and validate a little-endian GGUF v3 file. The archive retains its
+  original bytes and indexes tensor names for subsequent reads.
+  """
+  fn load(path : String) : Result(Archive, String) do
+    match File.read(path) do
+    Err(denied) -> Err(Authority.describe(denied))
+    Ok(Err(_)) -> Err("could not read GGUF file " ++ path)
+    Ok(Ok(data)) -> Result.map_err(parse(data), fn err -> path ++ ": " ++ err)
+    end
+  end
+
+  doc """Check whether the archive contains the named tensor."""
+  fn contains(archive : Archive, name : String) : Bool do
+    match archive do
+    GgufArchive(_, entries) -> Map.contains_key(entries, name, Map.str_cmp)
+    end
+  end
+
+  doc """Check the shape and borrow the archive storage for a Q4_0 or Q8_0 matrix."""
+  fn packed_matrix(archive : Archive, name : String, rows : Int, cols : Int) : Result(Option(PackedMatrix), String) do
+    match archive do
+    GgufArchive(data, entries) ->
+      match Map.get(entries, name, Map.str_cmp) do
+      None -> Err("missing tensor " ++ name)
+      Some(entry) ->
+        if entry.shape != [rows, cols] do
+          Err(name ++ " does not match the expected shape")
+        else if entry.dtype == 2 || entry.dtype == 8 do
+          if rows > 0 && cols > 0 do
+            Ok(Some(Packed(data, entry.offset, entry.dtype, rows, cols)))
+          else
+            Err(name ++ " has an empty matrix dimension")
+          end
+        else
+          Ok(None)
+        end end
+      end
+    end
+  end
+
+  fn matmul_transposed_rhs(input : NativeF32Arr, tokens : Int, weights : PackedMatrix) : Result(NativeF32Arr, String) do
+    match weights do
+    Packed(data, offset, dtype, rows, cols) ->
+      let length = NativeArray.length_f32(input)
+      if tokens <= 0 || length % cols != 0 || length / cols != tokens do
+        Err("invalid packed GGUF matmul input shape")
+      else
+        gguf_matmul_native(data, offset, dtype, rows, cols, input)
+      end
+    end
+  end
+
+  fn gather(weights : PackedMatrix, ids : List(Int)) : Result(NativeF32Arr, String) do
+    match weights do
+    Packed(data, offset, dtype, rows, cols) -> gguf_gather_native(data, offset, dtype, rows, cols, ids)
+    end
+  end
+
+  fn argmax_last(input : NativeF32Arr, weights : PackedMatrix) : Result(Int, String) do
+    match weights do
+    Packed(data, offset, dtype, rows, cols) -> gguf_argmax_native(data, offset, dtype, rows, cols, input)
+    end
+  end
+
+  doc """
+  Decode a tensor after checking its exact row-major shape. Supports F32,
+  F16, BF16, Q4_0, and Q8_0 tensors.
+  """
+  fn to_f32(archive : Archive, name : String, shape : List(Int)) : Result(NativeF32Arr, String) do
+    match archive do
+    GgufArchive(data, entries) -> do
+      match Map.get(entries, name, Map.str_cmp) do
+      None -> Err("missing tensor " ++ name)
+      Some(entry) -> do
+        if entry.shape == shape do
+          Result.map_err(gguf_decode_native(data, entry.offset, entry.count, entry.dtype), fn err -> name ++ ": " ++ err)
+        else
+          Err(name ++ " does not match the expected shape")
+        end
+      end
+      end
+    end
+    end
+  end
+
+end

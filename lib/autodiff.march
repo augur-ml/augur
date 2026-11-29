@@ -1,0 +1,288 @@
+mod Autodiff do
+  cap verified
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import EncoderGrad
+  import Nn
+  import TensorCpu
+  import Train
+
+  -- Matrix operations refer to earlier zero-based graph positions.
+  -- Linear uses output-by-input weights and an optional single-row bias.
+  type Op = Constant(TensorCpu.F32Matrix) | Parameter(String) | Linear(Int, Int, Option(Int))
+    | Add(Int, Int) | Relu(Int) | Gelu(Int) | LayerNorm(Int, Int, Int)
+    | EncoderAttention(Int, Int, Int, Int) | NormalizedMean(Int) | CrossEntropy(Int, List(Int))
+
+  ptype Gradients = {
+    pending: Map(Int, TensorCpu.F32Matrix),
+    named: Map(String, TensorCpu.F32Matrix)
+  }
+
+  pfn operand(values: Map(Int, TensorCpu.F32Matrix), index: Int): Result(TensorCpu.F32Matrix, String) do
+    match Map.get(values, index, Map.int_cmp) do
+      Some(value) -> Ok(value)
+      None -> Err("Autodiff operand " ++ int_to_string(index) ++ " must refer to an earlier node")
+    end
+  end
+
+  pfn add(left: TensorCpu.F32Matrix, right: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(left)
+    if TensorCpu.shape(right) == (rows, cols) do
+      let data = NativeArray.map2_f32(TensorCpu.data_f32(left), TensorCpu.data_f32(right), fn (a, b) -> a +. b)
+      TensorCpu.from_f32(rows, cols, data)
+    else
+      Err("Autodiff addition needs matrices with the same shape")
+    end
+  end
+
+  pfn bias_values(values, bias: Option(Int), outputs: Int): Result(Option(NativeF32Arr), String) do
+    match bias do
+      None -> Ok(None)
+      Some(index) ->
+        let? matrix = operand(values, index)
+        if TensorCpu.shape(matrix) == (1, outputs) do
+          Ok(Some(TensorCpu.data_f32(matrix)))
+        else
+          Err("Autodiff linear bias must be one row with the output width")
+        end
+    end
+  end
+
+  pfn normalized_mean(input: TensorCpu.F32Matrix): Result((TensorCpu.F32Matrix, Float), String) do
+    let (rows, cols) = TensorCpu.shape(input)
+    if rows <= 0 || cols <= 0 do
+      Err("Mean pooling needs a nonempty token matrix")
+    else
+      let data = TensorCpu.data_f32(input)
+      let tokens = List.range(0, rows)
+      let means = NativeArray.from_list_f32(List.map(List.range(0, cols), fn col ->
+        List.fold_left(tokens, 0.0, fn (sum, row) -> sum +. NativeArray.get_f32(data, row * cols + col))
+          /. int_to_float(rows)))
+      let squared = NativeArray.fold_f32(means, 0.0, fn (sum, value) -> sum +. value *. value)
+      let norm = Math.sqrt(squared)
+      if float_is_nan(norm) || float_is_infinite(norm) do
+        Err("Mean pooling needs a finite norm")
+      else
+        let divisor = if norm > 0.000000000001 do norm else 0.000000000001 end
+        let? normalized = TensorCpu.from_f32(1, cols, NativeArray.map_f32(means, fn value -> value /. divisor))
+        Ok((normalized, norm))
+      end
+    end
+  end
+
+  pfn normalized_mean_backward(input: TensorCpu.F32Matrix, upstream: TensorCpu.F32Matrix)
+      : Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(input)
+    if TensorCpu.shape(upstream) != (1, cols) do
+      Err("Mean pooling gradient must have one row and the input width")
+    else
+      let? (normalized, norm) = normalized_mean(input)
+      let values = TensorCpu.data_f32(normalized)
+      let gradients = TensorCpu.data_f32(upstream)
+      let projection = if norm > 0.000000000001 do
+        List.fold_left(List.range(0, cols), 0.0, fn (sum, col) ->
+          sum +. NativeArray.get_f32(values, col) *. NativeArray.get_f32(gradients, col))
+      else 0.0 end
+      let clamped = if norm > 0.000000000001 do norm else 0.000000000001 end
+      let divisor = clamped *. int_to_float(rows)
+      let row = List.map(List.range(0, cols), fn col ->
+        (NativeArray.get_f32(gradients, col) -. NativeArray.get_f32(values, col) *. projection) /. divisor)
+      TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(List.concat(List.repeat(row, rows))))
+    end
+  end
+
+  pfn evaluate(op: Op, values, parameters: Map(String, TensorCpu.F32Matrix)): Result(TensorCpu.F32Matrix, String) do
+    match op do
+      Constant(matrix) -> Ok(matrix)
+      Parameter(name) ->
+        match Map.get(parameters, name, Map.str_cmp) do
+          Some(matrix) -> Ok(matrix)
+          None -> Err("Unknown autodiff parameter " ++ name)
+        end
+      Linear(input, weight, bias) ->
+        let? x = operand(values, input)
+        let? w = operand(values, weight)
+        let (outputs, _) = TensorCpu.shape(w)
+        let? b = bias_values(values, bias, outputs)
+        Nn.linear_forward(x, w, b)
+      Add(left, right) ->
+        let? a = operand(values, left)
+        let? b = operand(values, right)
+        add(a, b)
+      Relu(input) ->
+        let? matrix = operand(values, input)
+        let (rows, cols) = TensorCpu.shape(matrix)
+        let data = NativeArray.map_f32(TensorCpu.data_f32(matrix), fn x -> if x < 0.0 do 0.0 else x end)
+        TensorCpu.from_f32(rows, cols, data)
+      Gelu(input) -> Result.flat_map(operand(values, input), EncoderGrad.gelu_forward)
+      LayerNorm(input, scale, bias) ->
+        let? x = operand(values, input)
+        let? s = operand(values, scale)
+        let? b = operand(values, bias)
+        let (rows, cols) = TensorCpu.shape(x)
+        if rows <= 0 || cols <= 0 || TensorCpu.shape(s) != (1, cols) || TensorCpu.shape(b) != (1, cols) do
+          Err("LayerNorm needs a nonempty input and scale and bias rows of the input width")
+        else
+          let? normalized = Nn.layer_norm(TensorCpu.data_f32(x), None, TensorCpu.data_f32(s), TensorCpu.data_f32(b))
+          TensorCpu.from_f32(rows, cols, normalized)
+        end
+      EncoderAttention(query, key, value, heads) ->
+        let? q = operand(values, query)
+        let? k = operand(values, key)
+        let? v = operand(values, value)
+        let (rows, cols) = TensorCpu.shape(q)
+        if TensorCpu.shape(k) != (rows, cols) || TensorCpu.shape(v) != (rows, cols) do
+          Err("Attention query, key and value matrices must have the same shape")
+        else
+          let? output = Nn.encoder_attention(TensorCpu.data_f32(q), TensorCpu.data_f32(k), TensorCpu.data_f32(v), cols, heads)
+          TensorCpu.from_f32(rows, cols, output)
+        end
+      NormalizedMean(input) ->
+        let? x = operand(values, input)
+        let? (pooled, _) = normalized_mean(x)
+        Ok(pooled)
+      CrossEntropy(_, _) -> Err("Cross-entropy must be the final autodiff operation")
+    end
+  end
+
+  pfn accumulate(gradients: Map(k, TensorCpu.F32Matrix), key: k, gradient: TensorCpu.F32Matrix,
+                  compare: k -> k -> Bool): Result(Map(k, TensorCpu.F32Matrix), String) do
+    let? total = match Map.get(gradients, key, compare) do
+      None -> Ok(gradient)
+      Some(previous) -> add(previous, gradient)
+    end
+    Ok(Map.insert(gradients, key, total, compare))
+  end
+
+  pfn accumulate_bias(gradients: Map(Int, TensorCpu.F32Matrix), bias: Option(Int), derivative: Option(NativeF32Arr))
+      : Result(Map(Int, TensorCpu.F32Matrix), String) do
+    match (bias, derivative) do
+      (None, None) -> Ok(gradients)
+      (Some(index), Some(data)) ->
+        let? gradient = TensorCpu.from_f32(1, NativeArray.length_f32(data), data)
+        accumulate(gradients, index, gradient, Map.int_cmp)
+      _ -> Err("Autodiff linear bias and its gradient must agree")
+    end
+  end
+
+  pfn propagate_inputs(gradients: Gradients, inputs: List((Int, TensorCpu.F32Matrix)))
+      : Result(Gradients, String) do
+    match inputs do
+      Nil -> Ok(gradients)
+      Cons((index, gradient), rest) ->
+        let? pending = accumulate(gradients.pending, index, gradient, Map.int_cmp)
+        propagate_inputs({ pending: pending, named: gradients.named }, rest)
+    end
+  end
+
+  pfn propagate(op: Op, gradient: TensorCpu.F32Matrix, values, gradients: Gradients): Result(Gradients, String) do
+    match op do
+      Constant(_) -> Ok(gradients)
+      Parameter(name) ->
+        let? named = accumulate(gradients.named, name, gradient, Map.str_cmp)
+        Ok({ pending: gradients.pending, named: named })
+      Linear(input, weight, bias) ->
+        let? x = operand(values, input)
+        let? w = operand(values, weight)
+        let? (dx, dw, db) = Train.linear_backward(x, w, gradient, Option.is_some(bias))
+        let? after_input = accumulate(gradients.pending, input, dx, Map.int_cmp)
+        let? after_weight = accumulate(after_input, weight, dw, Map.int_cmp)
+        let? pending = accumulate_bias(after_weight, bias, db)
+        Ok({ pending: pending, named: gradients.named })
+      Add(left, right) ->
+        let? after_left = accumulate(gradients.pending, left, gradient, Map.int_cmp)
+        let? pending = accumulate(after_left, right, gradient, Map.int_cmp)
+        Ok({ pending: pending, named: gradients.named })
+      Relu(input) ->
+        let? matrix = operand(values, input)
+        let (rows, cols) = TensorCpu.shape(matrix)
+        let data = NativeArray.map2_f32(TensorCpu.data_f32(matrix), TensorCpu.data_f32(gradient),
+                                        fn (x, upstream) -> if x > 0.0 do upstream else 0.0 end)
+        let? dx = TensorCpu.from_f32(rows, cols, data)
+        let? pending = accumulate(gradients.pending, input, dx, Map.int_cmp)
+        Ok({ pending: pending, named: gradients.named })
+      Gelu(input) ->
+        let? x = operand(values, input)
+        let? dx = EncoderGrad.gelu_backward(x, gradient)
+        propagate_inputs(gradients, [(input, dx)])
+      LayerNorm(input, scale, bias) ->
+        let? x = operand(values, input)
+        let? s = operand(values, scale)
+        let? (dx, ds, db) = EncoderGrad.layer_norm_backward(x, s, gradient)
+        propagate_inputs(gradients, [(input, dx), (scale, ds), (bias, db)])
+      EncoderAttention(query, key, value, heads) ->
+        let? q = operand(values, query)
+        let? k = operand(values, key)
+        let? v = operand(values, value)
+        let? (dq, dk, dv) = EncoderGrad.attention_backward(q, k, v, heads, gradient)
+        propagate_inputs(gradients, [(query, dq), (key, dk), (value, dv)])
+      NormalizedMean(input) ->
+        let? x = operand(values, input)
+        let? dx = normalized_mean_backward(x, gradient)
+        propagate_inputs(gradients, [(input, dx)])
+      CrossEntropy(_, _) -> Err("Autodiff reverse pass received a loss node")
+    end
+  end
+
+  pfn backward(tape: List((Int, Op)), values, gradients: Gradients): Result(Map(String, TensorCpu.F32Matrix), String) do
+    match tape do
+      Nil -> Ok(gradients.named)
+      Cons((index, op), rest) ->
+        match Map.get(gradients.pending, index, Map.int_cmp) do
+          None -> backward(rest, values, gradients)
+          Some(gradient) ->
+            let pending = Map.remove(gradients.pending, index, Map.int_cmp)
+            let? next = propagate(op, gradient, values, { pending: pending, named: gradients.named })
+            backward(rest, values, next)
+        end
+    end
+  end
+
+  pfn forward(ops: List(Op), parameters: Map(String, TensorCpu.F32Matrix), values, tape: List((Int, Op)),
+              index: {Int | _ >= 0})
+      : Result((Float, Map(String, TensorCpu.F32Matrix)), String) do
+    match ops do
+      Nil -> Err("An autodiff graph must end with cross-entropy")
+      Cons(CrossEntropy(input, targets), Nil) ->
+        let? logits = operand(values, input)
+        let? (loss, seed) = Train.cross_entropy(logits, targets)
+        let pending = Map.from_list_int([(input, seed)])
+        let? named = backward(tape, values, { pending: pending, named: Map.empty() })
+        Ok((loss, named))
+      Cons(op, rest) ->
+        let? value = Result.map_err(evaluate(op, values, parameters), fn error ->
+          "Autodiff node " ++ int_to_string(index) ++ ": " ++ error)
+        forward(rest, parameters, Map.insert(values, index, value, Map.int_cmp), Cons((index, op), tape), index + 1)
+    end
+  end
+
+  doc """
+  Evaluate a graph whose final operation is `CrossEntropy(logits, targets)`.
+  Operands refer to earlier zero-based positions. `Linear(input, weight, bias)`
+  uses output-by-input weights and an optional single-row bias.
+  Return the mean loss and gradients for the named parameters that affect it.
+  Contributions to a shared activation or name are summed. Each call has
+  independent activation and gradient storage.
+  """
+  fn value_and_grad(ops: List(Op), parameters: Map(String, TensorCpu.F32Matrix))
+      : Result((Float, Map(String, TensorCpu.F32Matrix)), String) do
+    forward(ops, parameters, Map.empty(), [], 0)
+  end
+
+  pfn forward_value(ops: List(Op), parameters: Map(String, TensorCpu.F32Matrix), values,
+                    index: Int): Result(TensorCpu.F32Matrix, String) do
+    match ops do
+      Nil -> Err("An autodiff value graph needs at least one operation")
+      Cons(op, Nil) -> evaluate(op, values, parameters)
+      Cons(op, rest) ->
+        let? value = evaluate(op, values, parameters)
+        forward_value(rest, parameters, Map.insert(values, index, value, Map.int_cmp), index + 1)
+    end
+  end
+
+  doc """Evaluate the last matrix in a graph without a loss node or a reverse pass."""
+  fn value(ops: List(Op), parameters: Map(String, TensorCpu.F32Matrix)): Result(TensorCpu.F32Matrix, String) do
+    forward_value(ops, parameters, Map.empty(), 0)
+  end
+end

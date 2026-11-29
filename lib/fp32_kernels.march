@@ -1,0 +1,12 @@
+mod Fp32Kernels do
+  needs Ffi
+  needs IO.Foreign
+  extern "march_ml" : Cap(Ffi) do
+    fn bias_native(x: NativeF32Arr, bias: NativeF32Arr, gelu: Bool): Result(NativeF32Arr, String)
+      = "march_ml_bias"
+  end
+
+  fn add_bias(x: NativeF32Arr, bias: NativeF32Arr, gelu: Bool): Result(NativeF32Arr, String) do
+    bias_native(x, bias, gelu)
+  end
+end

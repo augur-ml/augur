@@ -1,0 +1,156 @@
+mod Checkpoint do
+  cap verified
+  needs Ffi
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import SafeTensors
+  import TensorCpu
+
+  type Optimizer = Sgd(Float)
+  type State = { step: Int, optimizer: Optimizer, parameters: Map(String, TensorCpu.F32Matrix) }
+
+  extern "march_ml_checkpoint" : Cap(Ffi) do
+    fn format_rate_native(rate: Float): Result(String, String) = "march_ml_checkpoint_format_rate"
+    blocking fn write_native(path: String, header: String, tensors: List(NativeF32Arr)): Result(Bool, String)
+      = "march_ml_checkpoint_write"
+  end
+
+  pfn all_finite(data: NativeF32Arr): Bool do
+    NativeArray.fold_f32(data, true, fn (finite, value) -> finite && !float_is_nan(value) && !float_is_infinite(value))
+  end
+
+  pfn valid_name(name: String): Bool do
+    name != "" && name != "__metadata__"
+  end
+
+  pfn descriptor(name: String, shape: (Int, Int), start: Int, stop: Int): String do
+    let (rows, cols) = shape
+    Json.to_string(Json.encode_string(name)) ++ ":{\"dtype\":\"F32\",\"shape\":[" ++
+      int_to_string(rows) ++ "," ++ int_to_string(cols) ++ "],\"data_offsets\":[" ++
+      int_to_string(start) ++ "," ++ int_to_string(stop) ++ "]}"
+  end
+
+  pfn prepare(parameters: List((String, TensorCpu.F32Matrix)), offset: Int,
+              descriptions: List(String), tensors: List(NativeF32Arr))
+      : Result((List(String), List(NativeF32Arr)), String) do
+    match parameters do
+      Nil -> Ok((List.reverse(descriptions), List.reverse(tensors)))
+      Cons((name, matrix), rest) ->
+        let data = TensorCpu.data_f32(matrix)
+        let count = NativeArray.length_f32(data)
+        if !valid_name(name) do
+          Err("Invalid checkpoint parameter name " ++ name)
+        else if !all_finite(data) do
+          Err("Checkpoint parameter must be finite " ++ name)
+        else if count > (4611686018427387903 - offset) / 4 do
+          Err("Checkpoint payload is too large")
+        else
+          let stop = offset + count * 4
+          let entry = descriptor(name, TensorCpu.shape(matrix), offset, stop)
+          prepare(rest, stop, Cons(entry, descriptions), Cons(data, tensors))
+        end end end
+    end
+  end
+
+  pfn header(step: {Int | _ >= 0}, rate: String, descriptions: List(String)): String do
+    let metadata = Json.encode_object([
+      ("format_version", Json.encode_string("1")),
+      ("step", Json.encode_string(int_to_string(step))),
+      ("optimizer", Json.encode_string("sgd")),
+      ("learning_rate", Json.encode_string(rate))
+    ])
+    "{" ++ String.join(Cons("\"__metadata__\":" ++ Json.to_string(metadata), descriptions), ",") ++ "}"
+  end
+
+  pfn write_checkpoint(path: String, state: State, step: {Int | _ >= 0},
+                       rate: {Float | _ >= 0.0 && _ <= 1.7976931348623157e308}): Result(Unit, String)
+      needs IO.FileWrite, IO.Foreign, IO.Foreign.Blocking do
+    let? _ = Result.map_err(Authority.check("IO.FileWrite", path), Authority.describe)
+    let? _ = Result.map_err(Authority.check("IO.FileWrite", Path.dirname(path)), Authority.describe)
+    let ordered = List.sort_by(Map.to_list(state.parameters), fn (left, right) ->
+      let (a, _) = left
+      let (b, _) = right
+      a <= b)
+    let? (descriptions, tensors) = prepare(ordered, 0, [], [])
+    let? rate_text = format_rate_native(rate)
+    let? _ = Result.map_err(write_native(path, header(step, rate_text, descriptions), tensors),
+                            fn error -> path ++ ": " ++ error)
+    Ok(())
+  end
+
+  doc """
+  Save the complete FP32 state with an atomic replacement. The caller needs
+  write authority for the destination and its directory for the sibling temp file.
+  """
+  fn save(path: String, state: State): Result(Unit, String) needs IO.FileWrite, IO.Foreign, IO.Foreign.Blocking do
+    let step = state.step
+    match state.optimizer do
+      Sgd(rate) ->
+        if path == "" || String.ends_with(path, "/") do
+          Err("Checkpoint path must name a file")
+        else if step < 0 do
+          Err("Checkpoint step must be nonnegative")
+        else if !(rate >= 0.0 && rate <= 1.7976931348623157e308) do
+          Err("Checkpoint SGD learning rate must be finite and nonnegative")
+        else
+          write_checkpoint(path, state, step, rate)
+        end end end
+    end
+  end
+
+  pfn read_step(text: String): Option(Int) do
+    match string_to_int(text) do
+      Some(step) when step >= 0 && int_to_string(step) == text -> Some(step)
+      _ -> None
+    end
+  end
+
+  pfn read_settings(entries: Map(String, String)): Result((Int, Optimizer), String) do
+    let get = fn key -> Map.get(entries, key, Map.str_cmp)
+    match (get("format_version"), get("optimizer")) do
+      (Some("1"), Some("sgd")) ->
+        match (Option.flat_map(get("step"), read_step), Option.flat_map(get("learning_rate"), string_to_float)) do
+          (Some(step), Some(rate)) when rate >= 0.0 && rate <= 1.7976931348623157e308 -> Ok((step, Sgd(rate)))
+          _ -> Err("Checkpoint requires a nonnegative step and a finite nonnegative SGD learning rate")
+        end
+      (Some("1"), _) -> Err("Unsupported checkpoint optimizer")
+      _ -> Err("Unsupported or missing checkpoint format version")
+    end
+  end
+
+  pfn load_parameter(archive: SafeTensors.Archive, name: String, shape: (Int, Int))
+      : Result((String, TensorCpu.F32Matrix), String) do
+    if !valid_name(name) do
+      Err("Invalid checkpoint parameter name " ++ name)
+    else
+      let (rows, cols) = shape
+      let? data = SafeTensors.f32(archive, name, [rows, cols])
+      if all_finite(data) do
+        let? matrix = TensorCpu.from_f32(rows, cols, data)
+        Ok((name, matrix))
+      else
+        Err("Checkpoint parameter must be finite " ++ name)
+      end
+    end
+  end
+
+  doc """
+  Load a version 1 SGD checkpoint after checking its metadata and every FP32
+  parameter against the exact expected names and row-major matrix shapes.
+  """
+  fn load(path: String, expected: Map(String, (Int, Int))): Result(State, String)
+      needs IO.FileRead, IO.Foreign, IO.Foreign.Blocking do
+    let? archive = SafeTensors.load(path)
+    let? (step, optimizer) = read_settings(SafeTensors.metadata(archive))
+    match List.find(SafeTensors.tensor_names(archive), fn name -> !Map.contains_key(expected, name, Map.str_cmp)) do
+      Some(name) -> Err("Unexpected checkpoint parameter " ++ name)
+      None ->
+        let? entries = Result.collect(List.map(Map.to_list(expected), fn entry ->
+          let (name, shape) = entry
+          load_parameter(archive, name, shape)))
+        Ok({ step: step, optimizer: optimizer, parameters: Map.from_list_string(entries) })
+    end
+  end
+end

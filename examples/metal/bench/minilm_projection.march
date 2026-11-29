@@ -1,0 +1,88 @@
+mod MiniLmProjectionBenchmark do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+
+  import EmbedMetal
+  import MiniLm
+  import TensorMetal
+
+  pfn require_ok(result : Result(a, String)) : a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn project_separately(input : NativeF32Arr, tokens : Int, weights : List(TensorMetal.Matrix))
+      : Result(List(NativeF32Arr), String) do
+    Result.collect(List.map(weights, fn weight ->
+      let (_, width) = TensorMetal.shape(weight)
+      let? x = TensorMetal.upload_f32(input, tokens, width)
+      let? result = TensorMetal.matmul_transposed_rhs(x, weight)
+      TensorMetal.download_f32(result)))
+  end
+
+  pfn repeat(remaining : Int, embed : Unit -> Result(NativeF32Arr, String), checksum : Float) : Float do
+    if remaining == 0 do
+      checksum
+    else
+      let vector = require_ok(embed(()))
+      repeat(remaining - 1, embed, checksum +. NativeArray.get_f32(vector, 0))
+    end
+  end
+
+  pfn measure(name : String, tokens : Int, runs : Int, embed : Unit -> Result(NativeF32Arr, String)) : Unit do
+    let start = System.monotonic_time()
+    let checksum = repeat(runs, embed, 0.0)
+    let elapsed = System.monotonic_time() - start
+    if checksum == 0.0 || float_is_nan(checksum) do
+      panic("unexpected embedding checksum")
+    else
+      println(name ++ " " ++ int_to_string(tokens) ++ " " ++ int_to_string(runs) ++ " " ++ int_to_string(elapsed))
+      ()
+    end
+  end
+
+  pfn compare(expected : NativeF32Arr, actual : NativeF32Arr) : Unit do
+    let differences = NativeArray.map2_f32(expected, actual, fn (left, right) -> left -. right)
+    if NativeArray.length_f32(differences) == 384 &&
+        List.all(NativeArray.to_list_f32(differences), fn value -> value >= -0.00005 && value <= 0.00005) do
+      ()
+    else
+      panic("Metal embedding differs from the CPU reference")
+    end
+  end
+
+  pfn sample(ids : List(Int), cpu : MiniLm.Model,
+             gpu : MiniLm.Prepared(TensorMetal.Matrix),
+             runs : Int) : Unit do
+    let tokens = List.length(ids)
+    let run_cpu = fn _ -> MiniLm.embed_tokens(cpu, ids)
+    let run_serial = fn _ -> MiniLm.embed_prepared_tokens(gpu, ids, project_separately)
+    let run_batched = fn _ -> MiniLm.embed_prepared_tokens(gpu, ids, EmbedMetal.project)
+    let expected = require_ok(run_cpu(()))
+    compare(expected, require_ok(run_serial(())))
+    compare(expected, require_ok(run_batched(())))
+    let _ = repeat(2, run_cpu, 0.0)
+    let _ = repeat(2, run_serial, 0.0)
+    let _ = repeat(2, run_batched, 0.0)
+    measure("accelerate", tokens, runs, run_cpu)
+    measure("metal_serial", tokens, runs, run_serial)
+    measure("metal_batched", tokens, runs, run_batched)
+    measure("metal_batched", tokens, runs, run_batched)
+    measure("metal_serial", tokens, runs, run_serial)
+    measure("accelerate", tokens, runs, run_cpu)
+  end
+
+  fn main() : Unit needs IO.Console, IO.FileRead, IO.Foreign do
+    let path = "../../.models/all-MiniLM-L6-v2"
+    let model = require_ok(MiniLm.load(path))
+    let gpu = require_ok(MiniLm.load_prepared(path, TensorMetal.upload_f32))
+    println("backend tokens runs elapsed_ms")
+    sample(require_ok(MiniLm.token_ids(model, "This is an example sentence.")), model, gpu, 20)
+    sample(require_ok(MiniLm.token_ids(model, String.repeat("March and the CPU ", 100))), model, gpu, 10)
+  end
+end

@@ -1,0 +1,322 @@
+mod Decoder do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Fp32Kernels
+  import Nn
+  import Gguf
+  import SafeTensors
+  import HfTokenizer
+  import TensorCpu
+
+  type Family = Qwen25 | Qwen3 | SmolLM2
+  type Config = {
+    hidden: Int,
+    head_width: Int,
+    heads: Int,
+    kv_heads: Int,
+    mlp: Int,
+    vocab: Int,
+    layers: Int,
+    attention_bias: Bool,
+    attention_head_norm: Bool,
+    rope_theta: Float,
+    norm_epsilon: Float,
+    stop_tokens: List(Int),
+    system_prompt: Option(String),
+    assistant_prefix: String
+  }
+
+  pfn config(family: Family): Config do
+    match family do
+      Qwen25 -> {
+        hidden: 896, head_width: 64, heads: 14, kv_heads: 2, mlp: 4864, vocab: 151936, layers: 24,
+        attention_bias: true, attention_head_norm: false, rope_theta: 1000000.0, norm_epsilon: 0.000001,
+        stop_tokens: [151645, 151643],
+        system_prompt: Some("You are Qwen, created by Alibaba Cloud. You are a helpful assistant."),
+        assistant_prefix: ""
+      }
+      Qwen3 -> {
+        hidden: 1024, head_width: 128, heads: 16, kv_heads: 8, mlp: 3072, vocab: 151936, layers: 28,
+        attention_bias: false, attention_head_norm: true, rope_theta: 1000000.0, norm_epsilon: 0.000001,
+        stop_tokens: [151645, 151643],
+        system_prompt: None,
+        assistant_prefix: "<think>\n\n</think>\n\n"
+      }
+      SmolLM2 -> {
+        hidden: 576, head_width: 64, heads: 9, kv_heads: 3, mlp: 1536, vocab: 49152, layers: 30,
+        attention_bias: false, attention_head_norm: false, rope_theta: 100000.0, norm_epsilon: 0.00001,
+        stop_tokens: [2],
+        system_prompt: Some("You are a helpful AI assistant named SmolLM, trained by Hugging Face"),
+        assistant_prefix: ""
+      }
+    end
+  end
+
+  ptype Weights = SafeWeights(SafeTensors.Archive) | GgufWeights(Gguf.Archive)
+  ptype WeightMatrix = DenseWeights(TensorCpu.F32Matrix) | PackedWeights(Gguf.PackedMatrix)
+  type Projection = { weight: WeightMatrix, bias: Option(NativeF32Arr) }
+  type HeadNorm = { query: NativeF32Arr, key: NativeF32Arr }
+  type Layer = DecoderLayer({
+    pre_attention: NativeF32Arr,
+    q: Projection,
+    k: Projection,
+    v: Projection,
+    o: Projection,
+    head_norm: Option(HeadNorm),
+    pre_mlp: NativeF32Arr,
+    gate: Projection,
+    up: Projection,
+    down: Projection
+  })
+  type Kv = Kv(NativeF32Arr, NativeF32Arr)
+  opaque type Model = DecoderLoaded({
+    config: Config,
+    tokenizer: HfTokenizer.Tokenizer,
+    embedding: WeightMatrix,
+    output: WeightMatrix,
+    norm: NativeF32Arr,
+    layers: List(Layer)
+  })
+
+  extern "march_ml_decoder" : Cap(Ffi) do
+    fn decoder_gather_native(ids: List(Int), weights: NativeF32Arr, width: Int): Result(NativeF32Arr, String)
+      = "march_ml_decoder_gather"
+    fn decoder_rope_native(x: NativeF32Arr, width: Int, position: Int, theta: Float, head_width: Int): Result(NativeF32Arr, String)
+      = "march_ml_decoder_rope"
+    fn decoder_append_cache_native(cache: Option(NativeF32Arr), rows: NativeF32Arr, width: Int): Result(NativeF32Arr, String)
+      = "march_ml_decoder_append"
+    fn decoder_swiglu_native(gate: NativeF32Arr, up: NativeF32Arr): Result(NativeF32Arr, String)
+      = "march_ml_decoder_swiglu"
+    blocking fn decoder_argmax_native(x: NativeF32Arr, embedding: NativeF32Arr, width: Int): Result(Int, String)
+      = "march_ml_decoder_argmax"
+  end
+
+  pfn read_weights(archive: Weights, safe: String, gguf: String, shape: List(Int)): Result(NativeF32Arr, String) do
+    match archive do
+      SafeWeights(weights) -> SafeTensors.to_f32(weights, safe, shape)
+      GgufWeights(weights) -> Gguf.to_f32(weights, gguf, shape)
+    end
+  end
+
+  pfn read_matrix(archive: Weights, safe: String, gguf: String, rows: Int, cols: Int): Result(WeightMatrix, String) do
+    let? packed = match archive do
+      SafeWeights(_) -> Ok(None)
+      GgufWeights(weights) -> Gguf.packed_matrix(weights, gguf, rows, cols)
+    end
+    match packed do
+      Some(weight) -> Ok(PackedWeights(weight))
+      None ->
+        let? values = read_weights(archive, safe, gguf, [rows, cols])
+        let? matrix = TensorCpu.from_f32(rows, cols, values)
+        Ok(DenseWeights(matrix))
+    end
+  end
+
+  pfn read_projection(archive: Weights, safe: String, gguf: String,
+                      input: Int, output: Int, with_bias: Bool): Result(Projection, String) do
+    let? weight = read_matrix(archive, safe ++ ".weight", gguf ++ ".weight", output, input)
+    let? bias =
+      if with_bias do
+        Result.map(read_weights(archive, safe ++ ".bias", gguf ++ ".bias", [output]), fn values -> Some(values))
+      else
+        Ok(None)
+      end
+    Ok({ weight: weight, bias: bias })
+  end
+
+  pfn read_layer(archive: Weights, cfg: Config, index: Int): Result(Layer, String) do
+    let suffix = int_to_string(index) ++ "."
+    let safe = "model.layers." ++ suffix
+    let gguf = "blk." ++ suffix
+    let width = cfg.hidden
+    let q_width = cfg.heads * cfg.head_width
+    let kv_width = cfg.kv_heads * cfg.head_width
+    let? pre_attention = read_weights(archive, safe ++ "input_layernorm.weight", gguf ++ "attn_norm.weight", [width])
+    let? q = read_projection(archive, safe ++ "self_attn.q_proj", gguf ++ "attn_q", width, q_width, cfg.attention_bias)
+    let? k = read_projection(archive, safe ++ "self_attn.k_proj", gguf ++ "attn_k", width, kv_width, cfg.attention_bias)
+    let? v = read_projection(archive, safe ++ "self_attn.v_proj", gguf ++ "attn_v", width, kv_width, cfg.attention_bias)
+    let? o = read_projection(archive, safe ++ "self_attn.o_proj", gguf ++ "attn_output", q_width, width, false)
+    let? head_norm = if cfg.attention_head_norm do
+      let? query = read_weights(archive, safe ++ "self_attn.q_norm.weight", gguf ++ "attn_q_norm.weight", [cfg.head_width])
+      let? key = read_weights(archive, safe ++ "self_attn.k_norm.weight", gguf ++ "attn_k_norm.weight", [cfg.head_width])
+      Ok(Some({ query: query, key: key }))
+    else
+      Ok(None)
+    end
+    let? pre_mlp = read_weights(archive, safe ++ "post_attention_layernorm.weight", gguf ++ "ffn_norm.weight", [width])
+    let? gate = read_projection(archive, safe ++ "mlp.gate_proj", gguf ++ "ffn_gate", width, cfg.mlp, false)
+    let? up = read_projection(archive, safe ++ "mlp.up_proj", gguf ++ "ffn_up", width, cfg.mlp, false)
+    let? down = read_projection(archive, safe ++ "mlp.down_proj", gguf ++ "ffn_down", cfg.mlp, width, false)
+    Ok(DecoderLayer({ pre_attention: pre_attention, q: q, k: k, v: v, o: o, head_norm: head_norm,
+                      pre_mlp: pre_mlp, gate: gate, up: up, down: down }))
+  end
+
+  pfn read_layers(archive: Weights, cfg: Config, index: Int, layers: List(Layer)): Result(List(Layer), String) do
+    if index == cfg.layers do
+      Ok(List.reverse(layers))
+    else
+      let? layer = read_layer(archive, cfg, index)
+      read_layers(archive, cfg, index + 1, Cons(layer, layers))
+    end
+  end
+
+  pfn read_model(cfg: Config, tokenizer: HfTokenizer.Tokenizer, archive: Weights): Result(Model, String) do
+    let width = cfg.hidden
+    let? embedding = read_matrix(archive, "model.embed_tokens.weight", "token_embd.weight", cfg.vocab, width)
+    let? output = match archive do
+      SafeWeights(_) -> Ok(embedding)
+      GgufWeights(weights) ->
+        if Gguf.contains(weights, "output.weight") do
+          read_matrix(archive, "lm_head.weight", "output.weight", cfg.vocab, width)
+        else
+          Ok(embedding)
+        end
+    end
+    let? norm = read_weights(archive, "model.norm.weight", "output_norm.weight", [width])
+    let? layers = read_layers(archive, cfg, 0, [])
+    Ok(DecoderLoaded({ config: cfg, tokenizer: tokenizer, embedding: embedding,
+                       output: output, norm: norm, layers: layers }))
+  end
+
+  fn load(family: Family, directory: String): Result(Model, String) do
+    let? tokenizer = HfTokenizer.load_raw(Path.join(directory, "tokenizer.json"))
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    read_model(config(family), tokenizer, SafeWeights(archive))
+  end
+
+  fn load_qwen_gguf(path: String, tokenizer_path: String): Result(Model, String) do
+    let? tokenizer = HfTokenizer.load_raw(tokenizer_path)
+    let? archive = Gguf.load(path)
+    read_model(config(Qwen25), tokenizer, GgufWeights(archive))
+  end
+
+  pfn project(x: NativeF32Arr, tokens: Int, weights: Projection): Result(NativeF32Arr, String) do
+    match weights.weight do
+      PackedWeights(matrix) ->
+        let? values = Gguf.matmul_transposed_rhs(x, tokens, matrix)
+        match weights.bias do
+          Some(bias) -> Fp32Kernels.add_bias(values, bias, false)
+          None -> Ok(values)
+        end
+      DenseWeights(matrix) ->
+        let (_, input) = TensorCpu.shape(matrix)
+        let? mat = TensorCpu.from_f32(tokens, input, x)
+        Result.map(Nn.linear_forward(mat, matrix, weights.bias), TensorCpu.data_f32)
+    end
+  end
+
+  pfn forward_layer(cfg: Config, x: NativeF32Arr, tokens: Int, position: Int, layer: Layer, cache: Option(Kv))
+      : Result((NativeF32Arr, Kv), String) do
+    match layer do
+      DecoderLayer(weights) ->
+        let? normalized = Nn.rms_norm(x, weights.pre_attention, cfg.norm_epsilon, 1)
+        let? raw_q = project(normalized, tokens, weights.q)
+        let? raw_k = project(normalized, tokens, weights.k)
+        let? new_v = project(normalized, tokens, weights.v)
+        let? (norm_q, norm_k) = match weights.head_norm do
+          Some(norm) ->
+            let? query = Nn.rms_norm(raw_q, norm.query, cfg.norm_epsilon, cfg.heads)
+            let? key = Nn.rms_norm(raw_k, norm.key, cfg.norm_epsilon, cfg.kv_heads)
+            Ok((query, key))
+          None -> Ok((raw_q, raw_k))
+        end
+        let kv_width = cfg.kv_heads * cfg.head_width
+        let? q = decoder_rope_native(norm_q, cfg.heads * cfg.head_width, position, cfg.rope_theta, cfg.head_width)
+        let? new_k = decoder_rope_native(norm_k, kv_width, position, cfg.rope_theta, cfg.head_width)
+        let (old_k, old_v) = match cache do
+          Some(Kv(k, v)) -> (Some(k), Some(v))
+          None -> (None, None)
+        end
+        let? k = decoder_append_cache_native(old_k, new_k, kv_width)
+        let? v = decoder_append_cache_native(old_v, new_v, kv_width)
+        let? attended = Nn.causal_attention(q, k, v, cfg.heads, cfg.kv_heads, cfg.head_width)
+        let? projected = project(attended, tokens, weights.o)
+        let mixed = NativeArray.map2_f32(x, projected, fn (a, b) -> a +. b)
+        let? mlp_norm = Nn.rms_norm(mixed, weights.pre_mlp, cfg.norm_epsilon, 1)
+        let? gate = project(mlp_norm, tokens, weights.gate)
+        let? up = project(mlp_norm, tokens, weights.up)
+        let? joined = decoder_swiglu_native(gate, up)
+        let? down = project(joined, tokens, weights.down)
+        Ok((NativeArray.map2_f32(mixed, down, fn (a, b) -> a +. b), Kv(k, v)))
+    end
+  end
+
+  pfn forward(cfg: Config, x: NativeF32Arr, tokens: Int, position: Int, layers: List(Layer),
+              cache: List(Option(Kv)), updated: List(Option(Kv)))
+      : Result((NativeF32Arr, List(Option(Kv))), String) do
+    match (layers, cache) do
+      (Nil, Nil) -> Ok((x, List.reverse(updated)))
+      (Cons(layer, rest), Cons(cached, tail)) ->
+        let? (next, new_cache) = forward_layer(cfg, x, tokens, position, layer, cached)
+        forward(cfg, next, tokens, position, rest, tail, Cons(Some(new_cache), updated))
+      _ -> Err("KV cache does not match the loaded model")
+    end
+  end
+
+  pfn step(model: Model, ids: List(Int), position: Int, cache: List(Option(Kv)))
+      : Result((Int, List(Option(Kv))), String) do
+    match model do
+      DecoderLoaded(m) ->
+        let width = m.config.hidden
+        let? x = match m.embedding do
+          PackedWeights(matrix) -> Gguf.gather(matrix, ids)
+          DenseWeights(matrix) -> decoder_gather_native(ids, TensorCpu.data_f32(matrix), width)
+        end
+        let? (hidden, updated) = forward(m.config, x, List.length(ids), position, m.layers, cache, [])
+        let? normed = Nn.rms_norm(hidden, m.norm, m.config.norm_epsilon, 1)
+        let? next = match m.output do
+          PackedWeights(matrix) -> Gguf.argmax_last(normed, matrix)
+          DenseWeights(matrix) -> decoder_argmax_native(normed, TensorCpu.data_f32(matrix), width)
+        end
+        Ok((next, updated))
+    end
+  end
+
+  pfn generate_more(model: Model, stop_tokens: List(Int), next: Int, position: Int, remaining: Int,
+                    cache: List(Option(Kv)), generated: List(Int)): Result(List(Int), String) do
+    if List.any(stop_tokens, fn token -> token == next) do
+      Ok(List.reverse(generated))
+    else if remaining == 1 do
+      Ok(List.reverse(Cons(next, generated)))
+    else
+      let? (following, updated) = step(model, [next], position, cache)
+      generate_more(model, stop_tokens, following, position + 1, remaining - 1, updated, Cons(next, generated))
+    end end
+  end
+
+  fn prompt_ids(model: Model, prompt: String): Result(List(Int), String) do
+    match model do
+      DecoderLoaded(m) ->
+        let system = match m.config.system_prompt do
+          Some(text) -> "<|im_start|>system\n" ++ text ++ "<|im_end|>\n"
+          None -> ""
+        end
+        let rendered = system ++ "<|im_start|>user\n" ++ prompt
+          ++ "<|im_end|>\n<|im_start|>assistant\n" ++ m.config.assistant_prefix
+        HfTokenizer.encode_raw(m.tokenizer, rendered)
+    end
+  end
+
+  fn generate_tokens(model: Model, ids: List(Int), limit: Int): Result(List(Int), String) do
+    let tokens = List.length(ids)
+    if limit < 0 || tokens == 0 || tokens > 2048 || limit > 2048 - tokens do
+      Err("prompt and generation must fit in the 2048-token CPU context")
+    else if limit == 0 do
+      Ok([])
+    else
+      match model do
+        DecoderLoaded(m) ->
+          let? (next, cache) = step(model, ids, 0, List.repeat(None, m.config.layers))
+          generate_more(model, m.config.stop_tokens, next, tokens, limit, cache, [])
+      end
+    end end
+  end
+
+  fn decode(model: Model, ids: List(Int)): Result(String, String) do
+    match model do
+      DecoderLoaded(m) -> HfTokenizer.decode(m.tokenizer, ids)
+    end
+  end
+end

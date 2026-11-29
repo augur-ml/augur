@@ -1,0 +1,39 @@
+mod Embed do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import MiniLm
+
+  pfn embed(model: MiniLm.Model, text: String): Result(String, String) do
+    let? ids = MiniLm.token_ids(model, text)
+    let? embedding = MiniLm.embed_tokens(model, ids)
+    Ok(Json.to_string(Json.encode_object([
+      ("token_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+      ("embedding", Json.encode_array(List.map(NativeArray.to_list_f32(embedding), Json.encode_number)))
+    ])))
+  end
+
+  pfn print_embedding(loaded: Result(MiniLm.Model, String), text: String): Unit do
+    match Result.flat_map(loaded, fn model -> embed(model, text)) do
+      Ok(json) -> Authority.must(println(json))
+      Err(error) ->
+        println(error)
+        Authority.must(System.exit(1))
+    end
+  end
+
+  fn main(): Unit needs IO.Console, IO.FileRead, IO.Foreign, IO.Process do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons("--bge", Cons(directory, Cons(text, Nil)))) ->
+        print_embedding(MiniLm.load_bge(directory), text)
+      Cons(_, Cons(directory, Cons(text, Nil))) when directory != "--bge" ->
+        print_embedding(MiniLm.load(directory), text)
+      _ ->
+        println("Usage: embed [--bge] MODEL_DIR TEXT")
+        Authority.must(System.exit(2))
+    end
+  end
+end

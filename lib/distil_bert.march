@@ -1,0 +1,98 @@
+mod DistilBert do
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  use BertEncoder
+  import HfTokenizer
+  import SafeTensors
+  import TensorCpu
+
+  type Label = Negative | Positive
+  type Prediction = { label: Label, score: Float, negative_logit: Float, positive_logit: Float }
+  opaque type Model = Loaded({
+    tokenizer: HfTokenizer.Tokenizer,
+    embeddings: Embeddings,
+    layers: List(BertEncoder.Layer(TensorCpu.F32Matrix)),
+    pre_classifier: Linear(TensorCpu.F32Matrix),
+    classifier: Linear(TensorCpu.F32Matrix)
+  })
+
+  pfn read_layer(archive: SafeTensors.Archive, index: Int)
+      : Result(BertEncoder.Layer(TensorCpu.F32Matrix), String) do
+    let prefix = "distilbert.transformer.layer." ++ int_to_string(index)
+    let? query = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".attention.q_lin", 768, 768)
+    let? key = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".attention.k_lin", 768, 768)
+    let? value = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".attention.v_lin", 768, 768)
+    let? output = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".attention.out_lin", 768, 768)
+    let? attention_norm = BertEncoder.read_norm(archive, prefix ++ ".sa_layer_norm", 768)
+    let? expand = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".ffn.lin1", 768, 3072)
+    let? project = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, prefix ++ ".ffn.lin2", 3072, 768)
+    let? output_norm = BertEncoder.read_norm(archive, prefix ++ ".output_layer_norm", 768)
+    Ok(EncoderLayer({ query: query, key: key, value: value, attention_output: output,
+                      attention_norm: attention_norm, expand: expand, project: project, output_norm: output_norm }))
+  end
+
+  pfn read_layers(archive: SafeTensors.Archive, index: Int,
+                  layers: List(BertEncoder.Layer(TensorCpu.F32Matrix)))
+      : Result(List(BertEncoder.Layer(TensorCpu.F32Matrix)), String) do
+    if index == 6 do
+      Ok(List.reverse(layers))
+    else
+      let? layer = read_layer(archive, index)
+      read_layers(archive, index + 1, Cons(layer, layers))
+    end
+  end
+
+  doc """Load the English DistilBERT SST-2 classifier from local Hugging Face files."""
+  fn load(directory: String): Result(Model, String) do
+    let? tokenizer = HfTokenizer.load_bert_vocab(Path.join(directory, "vocab.txt"), 512)
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    let? words = SafeTensors.f32(archive, "distilbert.embeddings.word_embeddings.weight", [30522, 768])
+    let? positions = SafeTensors.f32(archive, "distilbert.embeddings.position_embeddings.weight", [512, 768])
+    let? norm = BertEncoder.read_norm(archive, "distilbert.embeddings.LayerNorm", 768)
+    let? layers = read_layers(archive, 0, [])
+    let? pre_classifier = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, "pre_classifier", 768, 768)
+    let? classifier = BertEncoder.read_linear(archive, BertEncoder.cpu_weights, "classifier", 768, 2)
+    let embeddings = { words: words, positions: positions, token_types: None, norm: norm,
+                       hidden: 768, heads: 12, max_tokens: 512 }
+    Ok(Loaded({ tokenizer: tokenizer, embeddings: embeddings, layers: layers,
+                pre_classifier: pre_classifier, classifier: classifier }))
+  end
+
+  fn token_ids(model: Model, text: String): Result(List(Int), String) do
+    match model do
+      Loaded(m) -> HfTokenizer.encode(m.tokenizer, text)
+    end
+  end
+
+  fn label_name(label: Label): String do
+    match label do
+      Negative -> "NEGATIVE"
+      Positive -> "POSITIVE"
+    end
+  end
+
+  doc """Classify one unpadded sequence of up to 512 token IDs, including its CLS and SEP tokens."""
+  fn classify_tokens(model: Model, ids: List(Int)): Result(Prediction, String) do
+    match model do
+      Loaded(m) ->
+        let? encoded = BertEncoder.encode(m.embeddings, ids, m.layers, BertEncoder.cpu_projections)
+        let first = BertEncoder.first_token(encoded, m.embeddings.hidden)
+        let? projected = BertEncoder.project_linear(BertEncoder.cpu_projections, first, 1, m.pre_classifier, false)
+        let activated = NativeArray.map_f32(projected, fn value -> Math.max_float(0.0, value))
+        let? logits = BertEncoder.project_linear(BertEncoder.cpu_projections, activated, 1, m.classifier, false)
+        let negative = NativeArray.get_f32(logits, 0)
+        let positive = NativeArray.get_f32(logits, 1)
+        let (label, margin) =
+          if positive > negative do (Positive, negative -. positive)
+          else (Negative, positive -. negative) end
+        let score = 1.0 /. (1.0 +. Math.exp(margin))
+        Ok({ label: label, score: score, negative_logit: negative, positive_logit: positive })
+    end
+  end
+
+  fn classify(model: Model, text: String): Result(Prediction, String) do
+    let? ids = token_ids(model, text)
+    classify_tokens(model, ids)
+  end
+end

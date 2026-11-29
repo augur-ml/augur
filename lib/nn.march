@@ -1,0 +1,117 @@
+mod Nn do
+  cap verified
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Fp32Kernels
+  import TensorCpu
+
+  extern "march_ml" : Cap(Ffi) do
+    fn layer_norm_native(x: NativeF32Arr, residual: Option(NativeF32Arr),
+                         scale: NativeF32Arr, bias: NativeF32Arr): Result(NativeF32Arr, String)
+      = "march_ml_encoder_layer_norm"
+    blocking fn encoder_attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                                         hidden: Int, heads: Int): Result(NativeF32Arr, String)
+      = "march_ml_encoder_attention"
+  end
+
+  extern "march_ml_decoder" : Cap(Ffi) do
+    fn rms_norm_native(x: NativeF32Arr, scale: NativeF32Arr, epsilon: Float,
+                       groups: Int): Result(NativeF32Arr, String)
+      = "march_ml_decoder_rmsnorm"
+    blocking fn causal_attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                                        heads: Int, kv_heads: Int, head_width: Int): Result(NativeF32Arr, String)
+      = "march_ml_decoder_attention"
+  end
+
+  doc """
+  Project a row-major input matrix using weights in output-by-input order.
+  An optional bias has one value per output feature and is added to every row.
+  """
+  fn linear_forward(x: TensorCpu.F32Matrix, weight: TensorCpu.F32Matrix, bias: Option(NativeF32Arr))
+      : Result(TensorCpu.F32Matrix, String) do
+    match bias do
+      None -> TensorCpu.matmul_transposed_rhs(x, weight)
+      Some(values) ->
+        let (width, _) = TensorCpu.shape(weight)
+        if NativeArray.length_f32(values) != width do
+          Err("Linear bias length must match the output width")
+        else
+          let? projected = TensorCpu.matmul_transposed_rhs(x, weight)
+          if width == 0 do
+            Ok(projected)
+          else
+            let (rows, _) = TensorCpu.shape(projected)
+            let? biased = Fp32Kernels.add_bias(TensorCpu.data_f32(projected), values, false)
+            TensorCpu.from_f32(rows, width, biased)
+          end
+        end
+    end
+  end
+
+  doc """Apply BERT LayerNorm with epsilon 1e-12 after adding an optional residual."""
+  fn layer_norm(x: NativeF32Arr, residual: Option(NativeF32Arr), scale: NativeF32Arr,
+                bias: NativeF32Arr): Result(NativeF32Arr, String) do
+    layer_norm_native(x, residual, scale, bias)
+  end
+
+  doc """
+  Apply RMS normalization to each of `groups` contiguous groups per token.
+  Each group has `length(scale)` entries and uses the same scale.
+  """
+  fn rms_norm(x: NativeF32Arr, scale: NativeF32Arr, epsilon: Float, groups: Int)
+      : Result(NativeF32Arr, String) do
+    rms_norm_native(x, scale, epsilon, groups)
+  end
+
+  pfn encoder_attention_checked(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                                hidden: {Int | _ > 0 && _ <= 2147483647}, heads: {Int | _ > 0 && hidden % _ == 0})
+      : Result(NativeF32Arr, String) do
+    encoder_attention_native(q, k, v, hidden, heads)
+  end
+
+  doc """
+  Apply full bidirectional attention to one unpadded sequence of 1 to 512 tokens.
+  Each input has the same number of token-major rows of width `hidden`.
+  `heads` must divide `hidden` evenly.
+  """
+  fn encoder_attention(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr, hidden: Int, heads: Int)
+      : Result(NativeF32Arr, String) do
+    if hidden > 0 && hidden <= 2147483647 && heads > 0 && hidden % heads == 0 do
+      encoder_attention_checked(q, k, v, hidden, heads)
+    else
+      Err("invalid attention shape")
+    end
+  end
+
+  doc """A causal query row sees at least one key and never passes the end of its cached key sequence."""
+  @[lemma]
+  fn causal_visible_keys_in_bounds(keys: {Int | _ > 0 && _ <= 2048},
+                                   queries: {Int | _ > 0 && _ <= keys},
+                                   row: {Int | _ >= 0 && _ < queries})
+      : {Unit | keys - queries + row + 1 >= 1 && keys - queries + row + 1 <= keys} do
+    ()
+  end
+
+  pfn causal_attention_checked(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                               heads: {Int | _ > 0}, kv_heads: {Int | _ > 0 && heads % _ == 0},
+                               head_width: {Int | _ > 0 && _ <= 128}): Result(NativeF32Arr, String) do
+    causal_attention_native(q, k, v, heads, kv_heads, head_width)
+  end
+
+  doc """
+  Apply grouped-query causal attention to token-major rows. Query rows have
+  width `heads * head_width` and align with the suffix of the key and value
+  rows, which have width `kv_heads * head_width`. `kv_heads` must divide
+  `heads` evenly. The kernel supports up to 2,048 key rows and head widths
+  up to 128.
+  """
+  fn causal_attention(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                      heads: Int, kv_heads: Int, head_width: Int): Result(NativeF32Arr, String) do
+    if heads > 0 && kv_heads > 0 && heads % kv_heads == 0 && head_width > 0 && head_width <= 128 do
+      causal_attention_checked(q, k, v, heads, kv_heads, head_width)
+    else
+      Err("invalid attention head counts")
+    end
+  end
+end

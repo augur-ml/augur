@@ -1,0 +1,155 @@
+mod HfRunner do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Decoder
+  import DistilBert
+  import HfCatalog
+  import HuggingFace
+  import MiniLm
+  import Reranker
+
+  ptype Args = {
+    cache_dir: String, variant: Option(String), fetch_only: Bool, max_tokens: Int,
+    input_json: Option(String), positional: List(String)
+  }
+
+  pfn parse(args: List(String), options: Args): Result(Args, String) do
+    match args do
+      Nil -> Ok({ options with positional: List.reverse(options.positional) })
+      Cons("--", rest) -> Ok({ options with positional: List.append(List.reverse(options.positional), rest) })
+      Cons("--fetch-only", rest) -> parse(rest, { options with fetch_only: true })
+      Cons("--cache-dir", Cons(value, rest)) when !String.starts_with(value, "--") ->
+        parse(rest, { options with cache_dir: value })
+      Cons("--variant", Cons(value, rest)) when !String.starts_with(value, "--") ->
+        parse(rest, { options with variant: Some(value) })
+      Cons("--input-json", Cons(value, rest)) when !String.starts_with(value, "--") ->
+        parse(rest, { options with input_json: Some(value) })
+      Cons("--max-tokens", Cons(value, rest)) ->
+        match string_to_int(value) do
+          Some(count) when count >= 0 && count <= 2048 && int_to_string(count) == value ->
+            parse(rest, { options with max_tokens: count })
+          _ -> Err("--max-tokens must be an integer from 0 to 2048")
+        end
+      Cons(value, rest) ->
+        if String.starts_with(value, "--") do
+          Err("Unknown or incomplete Hugging Face option " ++ value)
+        else
+          parse(rest, { options with positional: Cons(value, options.positional) })
+        end
+    end
+  end
+
+  pfn embedding(model: MiniLm.Model, text: String): Result(JsonValue, String) do
+    let? ids = MiniLm.token_ids(model, text)
+    let? encoded = MiniLm.embed_tokens(model, ids)
+    Ok(Json.encode_object([
+      ("token_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+      ("embedding", Json.encode_array(List.map(NativeArray.to_list_f32(encoded), Json.encode_number)))
+    ]))
+  end
+
+  pfn classify(model: DistilBert.Model, text: String): Result(JsonValue, String) do
+    let? ids = DistilBert.token_ids(model, text)
+    let? prediction = DistilBert.classify_tokens(model, ids)
+    Ok(Json.encode_object([
+      ("token_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+      ("label", Json.encode_string(DistilBert.label_name(prediction.label))),
+      ("score", Json.encode_number(prediction.score)),
+      ("logits", Json.encode_array(List.map([prediction.negative_logit, prediction.positive_logit], Json.encode_number)))
+    ]))
+  end
+
+  pfn encode_passage(row: Reranker.RankedPassage): JsonValue do
+    Json.encode_object([
+      ("passage", Json.encode_string(row.passage)),
+      ("score", Json.encode_number(row.score))
+    ])
+  end
+
+  pfn generate(model: Decoder.Model, prompt: String, limit: Int): Result(JsonValue, String) do
+    let? ids = Decoder.prompt_ids(model, prompt)
+    let? tokens = Decoder.generate_tokens(model, ids, limit)
+    let? output = Decoder.decode(model, tokens)
+    Ok(Json.encode_object([
+      ("prompt_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+      ("token_ids", Json.encode_array(List.map(tokens, Json.encode_int))),
+      ("text", Json.encode_string(output))
+    ]))
+  end
+
+  pfn predict(model: HuggingFace.Model, input: List(String), limit: Int): Result(JsonValue, String) do
+    match (model, input) do
+      (HuggingFace.Embedder(encoder), Cons(text, Nil)) -> embedding(encoder, text)
+      (HuggingFace.Classifier(classifier), Cons(text, Nil)) -> classify(classifier, text)
+      (HuggingFace.TextGenerator(decoder), Cons(prompt, Nil)) -> generate(decoder, prompt, limit)
+      (HuggingFace.PassageReranker(reranker), Cons(query, Cons(first, rest))) ->
+        Result.map(Reranker.rerank(reranker, query, Cons(first, rest)),
+                   fn rows -> Json.encode_array(List.map(rows, encode_passage)))
+      _ -> Err("The Hugging Face loader returned a model incompatible with the catalog input")
+    end
+  end
+
+  pfn input_string(value: JsonValue): Result(String, String) do
+    match value do
+      Str(text) -> Ok(text)
+      _ -> Err("--input-json needs an array of strings")
+    end
+  end
+
+  pfn read_input(path: String): Result(List(String), String) do
+    let? read = Result.map_err(File.read(path), Authority.describe)
+    let? text = Result.map_err(read, fn _ -> "Could not read Hugging Face input file " ++ path)
+    match Json.parse(text) do
+      Ok(Array(values)) -> Result.collect(List.map(values, input_string))
+      _ -> Err("--input-json needs an array of strings")
+    end
+  end
+
+  pfn check_input(id: String, variant: Option(String), input: List(String)): Result(Unit, String) do
+    let? entry = HfCatalog.find(id, variant)
+    match (entry.loader, input) do
+      (HfCatalog.CrossEncoder, Cons(_, Cons(_, _))) -> Ok(())
+      (HfCatalog.CrossEncoder, _) -> Err("A reranker needs a query and at least one passage")
+      (_, Cons(_, Nil)) -> Ok(())
+      _ -> Err("This Hugging Face model needs exactly one input string")
+    end
+  end
+
+  pfn execute(args: Args): Result(String, String) do
+    let options = { cache_dir: args.cache_dir, offline: false, variant: args.variant }
+    match (args.positional, args.fetch_only, args.input_json) do
+      (Cons(id, Nil), true, None) -> HuggingFace.prepare(id, options)
+      (Cons(id, input), false, file) ->
+        let? supplied = match (input, file) do
+          (_, None) -> Ok(input)
+          (Nil, Some(path)) -> read_input(path)
+          _ -> Err("Supply input arguments or --input-json, one at a time")
+        end
+        let? _ = check_input(id, args.variant, supplied)
+        let? model = HuggingFace.load(id, options)
+        Result.map(predict(model, supplied, args.max_tokens), Json.to_string)
+      _ -> Err("Supply a model ID and input, or a model ID with --fetch-only. See forge march_ml.hf --help")
+    end
+  end
+
+  pfn respond(message: String): Unit do
+    Authority.must(println("march_ml.hf result " ++ Json.to_string(Json.encode_string(message))))
+  end
+
+  fn main(): Unit do
+    let initial = { cache_dir: ".models/hf", variant: None, fetch_only: false, max_tokens: 32,
+                    input_json: None, positional: [] }
+    let arguments = List.drop(Authority.must(System.argv()), 1)
+    match Result.flat_map(parse(arguments, initial), execute) do
+      Ok(output) -> respond(output)
+      Err(message) ->
+        respond(message)
+        Authority.must(System.exit(1))
+    end
+  end
+end

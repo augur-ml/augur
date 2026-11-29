@@ -1,0 +1,185 @@
+mod MiniLmTraining do
+  cap verified
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Autodiff
+  import BertEncoder
+  import TensorCpu
+  import Train
+
+  opaque type Parameters = LastBlockParameters(Map(String, TensorCpu.F32Matrix))
+  ptype Graph = { next: Int, reversed: List(Autodiff.Op) }
+
+  pfn entries(parameters: Parameters): Map(String, TensorCpu.F32Matrix) do
+    match parameters do
+      LastBlockParameters(named) -> named
+    end
+  end
+
+  pfn row(values: NativeF32Arr): Result(TensorCpu.F32Matrix, String) do
+    TensorCpu.from_f32(1, NativeArray.length_f32(values), values)
+  end
+
+  pfn linear_parameters(name: String, layer: BertEncoder.Linear(TensorCpu.F32Matrix))
+      : Result(List((String, TensorCpu.F32Matrix)), String) do
+    let? bias = row(layer.bias)
+    Ok([(name ++ ".weight", layer.weight), (name ++ ".bias", bias)])
+  end
+
+  pfn norm_parameters(name: String, layer: BertEncoder.Norm): Result(List((String, TensorCpu.F32Matrix)), String) do
+    let? scale = row(layer.scale)
+    let? bias = row(layer.bias)
+    Ok([(name ++ ".weight", scale), (name ++ ".bias", bias)])
+  end
+
+  doc """Name the trainable FP32 parameters of a loaded MiniLM encoder block."""
+  fn encoder_parameters(block: BertEncoder.Layer(TensorCpu.F32Matrix)): Result(Parameters, String) do
+    match block do
+      BertEncoder.EncoderLayer(layer) ->
+        let? projections = Result.collect(List.map([
+          ("query", layer.query), ("key", layer.key), ("value", layer.value),
+          ("attention_output", layer.attention_output), ("expand", layer.expand), ("project", layer.project)
+        ], fn entry ->
+          let (name, weights) = entry
+          linear_parameters(name, weights)))
+        let? norms = Result.collect(List.map([
+          ("attention_norm", layer.attention_norm), ("output_norm", layer.output_norm)
+        ], fn entry ->
+          let (name, weights) = entry
+          norm_parameters(name, weights)))
+        Ok(LastBlockParameters(Map.from_list_string(List.concat(List.append(projections, norms)))))
+    end
+  end
+
+  doc """Attach an output-by-input two-class prediction head to the trainable block."""
+  fn with_head(parameters: Parameters, weight: TensorCpu.F32Matrix, bias: TensorCpu.F32Matrix)
+      : Result(Parameters, String) do
+    if TensorCpu.shape(weight) != (2, 384) || TensorCpu.shape(bias) != (1, 2) do
+      Err("Fine-tuning needs a two-class head with 384 input features and one bias row")
+    else
+      let weighted = Map.insert(entries(parameters), "head.weight", weight, Map.str_cmp)
+      Ok(LastBlockParameters(Map.insert(weighted, "head.bias", bias, Map.str_cmp)))
+    end
+  end
+
+  doc """Read one named parameter without exposing the parameter set's representation."""
+  fn parameter(parameters: Parameters, name: String): Option(TensorCpu.F32Matrix) do
+    Map.get(entries(parameters), name, Map.str_cmp)
+  end
+
+  pfn add_node(graph: Graph, op: Autodiff.Op): (Graph, Int) do
+    ({ next: graph.next + 1, reversed: Cons(op, graph.reversed) }, graph.next)
+  end
+
+  pfn parameters_nodes(graph: Graph, name: String): (Graph, Int, Int) do
+    let (g1, weight) = add_node(graph, Autodiff.Parameter(name ++ ".weight"))
+    let (g2, bias) = add_node(g1, Autodiff.Parameter(name ++ ".bias"))
+    (g2, weight, bias)
+  end
+
+  pfn linear_node(graph: Graph, input: Int, name: String): (Graph, Int) do
+    let (g1, weight, bias) = parameters_nodes(graph, name)
+    add_node(g1, Autodiff.Linear(input, weight, Some(bias)))
+  end
+
+  pfn residual_norm(graph: Graph, input: Int, residual: Int, name: String): (Graph, Int) do
+    let (g1, added) = add_node(graph, Autodiff.Add(input, residual))
+    let (g2, scale, bias) = parameters_nodes(g1, name)
+    add_node(g2, Autodiff.LayerNorm(added, scale, bias))
+  end
+
+  pfn encoder_graph(tokens: TensorCpu.F32Matrix): (Graph, Int) do
+    let (g1, input) = add_node({ next: 0, reversed: [] }, Autodiff.Constant(tokens))
+    let (g2, query) = linear_node(g1, input, "query")
+    let (g3, key) = linear_node(g2, input, "key")
+    let (g4, value) = linear_node(g3, input, "value")
+    let (g5, context) = add_node(g4, Autodiff.EncoderAttention(query, key, value, 12))
+    let (g6, attended) = linear_node(g5, context, "attention_output")
+    let (g7, attention_norm) = residual_norm(g6, attended, input, "attention_norm")
+    let (g8, expanded) = linear_node(g7, attention_norm, "expand")
+    let (g9, activated) = add_node(g8, Autodiff.Gelu(expanded))
+    let (g10, projected) = linear_node(g9, activated, "project")
+    let (g11, normalized) = residual_norm(g10, projected, attention_norm, "output_norm")
+    add_node(g11, Autodiff.NormalizedMean(normalized))
+  end
+
+  pfn logits_graph(tokens: TensorCpu.F32Matrix): (Graph, Int) do
+    let (graph, pooled) = encoder_graph(tokens)
+    linear_node(graph, pooled, "head")
+  end
+
+  doc """Run the trainable last block and mean-pool its unpadded token activations."""
+  fn embedding(parameters: Parameters, tokens: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (graph, _) = encoder_graph(tokens)
+    Autodiff.value(List.reverse(graph.reversed), entries(parameters))
+  end
+
+  doc """Run the last block and two-class classifier on one sequence."""
+  fn logits(parameters: Parameters, tokens: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (graph, _) = logits_graph(tokens)
+    Autodiff.value(List.reverse(graph.reversed), entries(parameters))
+  end
+
+  pfn sample_gradient(parameters: Map(String, TensorCpu.F32Matrix), tokens: TensorCpu.F32Matrix, label: Int)
+      : Result((Float, Map(String, TensorCpu.F32Matrix)), String) do
+    let (graph, output) = logits_graph(tokens)
+    let (loss, _) = add_node(graph, Autodiff.CrossEntropy(output, [label]))
+    Autodiff.value_and_grad(List.reverse(loss.reversed), parameters)
+  end
+
+  pfn add_gradient(sums: Map(String, TensorCpu.F32Matrix), name: String, gradient: TensorCpu.F32Matrix)
+      : Result(Map(String, TensorCpu.F32Matrix), String) do
+    let? total = match Map.get(sums, name, Map.str_cmp) do
+      None -> Ok(gradient)
+      Some(previous) ->
+        let (rows, cols) = TensorCpu.shape(gradient)
+        let added = NativeArray.map2_f32(TensorCpu.data_f32(previous), TensorCpu.data_f32(gradient),
+                                          fn (a, b) -> a +. b)
+        TensorCpu.from_f32(rows, cols, added)
+    end
+    Ok(Map.insert(sums, name, total, Map.str_cmp))
+  end
+
+  pfn batch_gradient(parameters: Map(String, TensorCpu.F32Matrix), samples: List((TensorCpu.F32Matrix, Int)),
+                     loss: Float, sums: Map(String, TensorCpu.F32Matrix))
+      : Result((Float, Map(String, TensorCpu.F32Matrix)), String) do
+    match samples do
+      Nil -> Ok((loss, sums))
+      Cons((tokens, label), rest) ->
+        let? (current_loss, gradients) = sample_gradient(parameters, tokens, label)
+        let? totals = Map.fold(gradients, Ok(sums), fn (result, name, gradient) ->
+          Result.flat_map(result, fn total -> add_gradient(total, name, gradient)))
+        batch_gradient(parameters, rest, loss +. current_loss, totals)
+    end
+  end
+
+  doc """
+  Average gradients over the nonempty batch and apply one SGD step.
+  Each sample contains its own unpadded token matrix and a zero-based label.
+  """
+  fn step(parameters: Parameters, samples: List((TensorCpu.F32Matrix, Int)), encoder_rate: Float, head_rate: Float)
+      : Result((Float, Parameters), String) do
+    let count = List.length(samples)
+    if count <= 0 do
+      Err("Fine-tuning needs at least one sample per step")
+    else if !(encoder_rate >= 0.0 && encoder_rate <= 1.7976931348623157e308 &&
+              head_rate >= 0.0 && head_rate <= 1.7976931348623157e308) do
+      Err("Fine-tuning rates must be finite and nonnegative")
+    else
+      let named = entries(parameters)
+      let? (loss, gradients) = batch_gradient(named, samples, 0.0, Map.empty())
+      let size = int_to_float(count)
+      let? updated = Map.fold(gradients, Ok(named), fn (result, name, derivative) ->
+        let? state = result
+        match Map.get(named, name, Map.str_cmp) do
+          None -> Err("Unknown fine-tuning parameter " ++ name)
+          Some(parameter) ->
+            let rate = if String.starts_with(name, "head.") do head_rate else encoder_rate end
+            let? next = Train.sgd(parameter, derivative, rate /. size)
+            Ok(Map.insert(state, name, next, Map.str_cmp))
+        end)
+      Ok((loss /. size, LastBlockParameters(updated)))
+    end end
+  end
+end

@@ -1,0 +1,70 @@
+mod SafeTensorsTest do
+
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+
+  import SafeTensors
+
+  pfn require_ok(result : Result(a, String)) : a do
+    match result do
+    Ok(value) -> value
+    Err(message) -> panic(message)
+    end
+  end
+
+  pfn formats() : SafeTensors.Archive do
+    require_ok(SafeTensors.load("test/fixtures/safetensors_float_formats.safetensors"))
+  end
+
+  pfn check_special_values(values : NativeF32Arr) : Unit do
+    Test.assert_true(NativeArray.get_f32(values, 2) == 0.0, "positive zero")
+    let negative_zero = NativeArray.get_f32(values, 3)
+    Test.assert_true(negative_zero == 0.0 && String.starts_with(float_to_string(negative_zero), "-"), "negative zero")
+    Test.assert_true(NativeArray.get_f32(values, 8) == float_infinity(), "positive infinity")
+    Test.assert_true(NativeArray.get_f32(values, 9) == float_neg_infinity(), "negative infinity")
+    Test.assert_true(float_is_nan(NativeArray.get_f32(values, 10)), "quiet NaN")
+    Test.assert_true(float_is_nan(NativeArray.get_f32(values, 11)), "signaling NaN")
+  end
+
+  test "widening FP16 preserves normal, subnormal, and special values" do
+    let values = require_ok(SafeTensors.to_f32(formats(), "fp16", [12]))
+    assert NativeArray.length_f32(values) == 12
+    assert NativeArray.get_f32(values, 0) == 1.5
+    assert NativeArray.get_f32(values, 1) == -2.5
+    assert NativeArray.get_f32(values, 4) == 0.000000059604644775390625
+    assert NativeArray.get_f32(values, 5) == -0.00006097555160522461
+    assert NativeArray.get_f32(values, 6) == 0.00006103515625
+    assert NativeArray.get_f32(values, 7) == 65504.0
+    check_special_values(values)
+  end
+
+  test "widening BF16 preserves normal, subnormal, and special values" do
+    let values = require_ok(SafeTensors.to_f32(formats(), "bf16", [12]))
+    assert NativeArray.length_f32(values) == 12
+    assert NativeArray.get_f32(values, 0) == 1.5
+    assert NativeArray.get_f32(values, 1) == -2.5
+    assert NativeArray.get_f32(values, 4) == 0.00000000000000000000000000000000000000009183549615799121
+    assert NativeArray.get_f32(values, 5) == -0.000000000000000000000000000000000000011663108012064884
+    assert NativeArray.get_f32(values, 6) == 0.000000000000000000000000000000000000011754943508222875
+    assert NativeArray.get_f32(values, 7) == 338953138925153550000000000000000000000.0
+    check_special_values(values)
+  end
+
+  test "SafeTensors checks shape and dtype for both accessors" do
+    let archive = formats()
+    let exact = require_ok(SafeTensors.f32(archive, "fp32", [1]))
+    let widened = require_ok(SafeTensors.to_f32(archive, "fp32", [1]))
+    let empty = require_ok(SafeTensors.to_f32(archive, "empty", [0]))
+    assert NativeArray.get_f32(exact, 0) == -3.5
+    assert NativeArray.get_f32(widened, 0) == -3.5
+    assert NativeArray.length_f32(empty) == 0
+    assert Result.is_err(SafeTensors.f32(archive, "fp16", [12]))
+    assert Result.is_err(SafeTensors.f32(archive, "bf16", [12]))
+    assert Result.is_err(SafeTensors.to_f32(archive, "fp16", [3, 4]))
+    assert Result.is_err(SafeTensors.to_f32(archive, "integer", []))
+    assert Result.is_err(SafeTensors.to_f32(archive, "missing", []))
+  end
+
+end

@@ -1,0 +1,13 @@
+[PAD]
+[UNK]
+[CLS]
+[SEP]
+[MASK]
+hello
+,
+cafe
+中
+国
+play
+##ing
+!

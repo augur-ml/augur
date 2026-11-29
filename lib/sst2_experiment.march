@@ -1,0 +1,116 @@
+mod Sst2Experiment do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Nn
+  import TensorCpu
+  import Train
+
+  type Sample = { id: Int, sentence: String, label: Int }
+  type Head = { weight: TensorCpu.F32Matrix, bias: TensorCpu.F32Matrix }
+
+  fn initial_head(): Result(Head, String) do
+    let? weight = TensorCpu.from_f32(2, 384, NativeArray.make_f32(768, 0.0))
+    let? bias = TensorCpu.from_f32(1, 2, NativeArray.make_f32(2, 0.0))
+    Ok({ weight: weight, bias: bias })
+  end
+
+  pfn parse_sample(line: String): Result(Sample, String) do
+    let? row = Json.parse(line)
+    match (Json.get(row, "id"), Json.get(row, "sentence"), Json.get(row, "label")) do
+      (Some(Number(id)), Some(Str(sentence)), Some(Number(label))) ->
+        if id >= 0.0 && id <= 9007199254740991.0 && int_to_float(float_to_int(id)) == id &&
+           (label == 0.0 || label == 1.0) do
+          Ok({ id: float_to_int(id), sentence: sentence, label: float_to_int(label) })
+        else
+          Err("expected a nonnegative integer id and a label of 0 or 1")
+        end
+      _ -> Err("expected id, sentence, and label fields")
+    end
+  end
+
+  fn read_split(path: String): Result(List(Sample), String) do
+    match File.read_lines(path) do
+      Err(denied) -> Err(Authority.describe(denied))
+      Ok(Err(_)) -> Err("could not read " ++ path)
+      Ok(Ok(Nil)) -> Err(path ++ " must contain at least one row")
+      Ok(Ok(lines)) -> Result.collect(List.map(List.enumerate(lines), fn entry ->
+        let (i, line) = entry
+        Result.map_err(parse_sample(line), fn problem -> path ++ " line " ++ int_to_string(i + 1) ++ ": " ++ problem)))
+    end
+  end
+
+  fn same_split(left: List(Sample), right: List(Sample)): Bool do
+    match (left, right) do
+      (Nil, Nil) -> true
+      (Cons(a, rest_a), Cons(b, rest_b)) ->
+        a.id == b.id && a.sentence == b.sentence && a.label == b.label && same_split(rest_a, rest_b)
+      _ -> false
+    end
+  end
+
+  fn logits(features: TensorCpu.F32Matrix, head: Head): Result(TensorCpu.F32Matrix, String) do
+    Nn.linear_forward(features, head.weight, Some(TensorCpu.data_f32(head.bias)))
+  end
+
+  fn train_step(features: TensorCpu.F32Matrix, labels: List(Int), head: Head, rate: Float)
+      : Result((Float, Head), String) do
+    let? predicted = logits(features, head)
+    let? (loss, gradient) = Train.cross_entropy(predicted, labels)
+    let? (_, dw, db) = Train.linear_backward(features, head.weight, gradient, true)
+    match db do
+      None -> Err("missing classifier bias gradient")
+      Some(array) ->
+        let? bias_gradient = TensorCpu.from_f32(1, 2, array)
+        let? weight = Train.sgd(head.weight, dw, rate)
+        let? bias = Train.sgd(head.bias, bias_gradient, rate)
+        Ok((loss, { weight: weight, bias: bias }))
+    end
+  end
+
+  fn optimize(features: TensorCpu.F32Matrix, labels: List(Int), head: Head, rate: Float, steps: Int)
+      : Result(Head, String) do
+    if steps < 0 do
+      Err("SST-2 optimization needs a nonnegative step count")
+    else if steps == 0 do
+      Ok(head)
+    else
+      let? (_, updated) = train_step(features, labels, head, rate)
+      optimize(features, labels, updated, rate, steps - 1)
+    end end
+  end
+
+  pfn f1(correct: Int, errors: Int): Float do
+    let denominator = 2 * correct + errors
+    if denominator == 0 do 0.0 else int_to_float(2 * correct) /. int_to_float(denominator) end
+  end
+
+  fn classification_metrics(labels: List(Int), predictions: List(Int)): List((String, JsonValue)) do
+    let (tn, tp, errors) = List.fold_left(List.zip(labels, predictions), (0, 0, 0), fn (counts, pair) ->
+      let (negatives, positives, wrong) = counts
+      match pair do
+        (0, 0) -> (negatives + 1, positives, wrong)
+        (1, 1) -> (negatives, positives + 1, wrong)
+        _ -> (negatives, positives, wrong + 1)
+      end)
+    [
+      ("accuracy", Json.encode_number(int_to_float(tn + tp) /. int_to_float(List.length(labels)))),
+      ("macro_f1", Json.encode_number((f1(tn, errors) +. f1(tp, errors)) /. 2.0))
+    ]
+  end
+
+  fn score(values: TensorCpu.F32Matrix, labels: List(Int)): Result(JsonValue, String) do
+    let (rows, cols) = TensorCpu.shape(values)
+    if cols != 2 do
+      Err("SST-2 scoring needs exactly two logits per row")
+    else
+      let? (loss, _) = Train.cross_entropy(values, labels)
+      let data = TensorCpu.data_f32(values)
+      let predictions = List.map(List.range(0, rows), fn row ->
+        if NativeArray.get_f32(data, row * 2 + 1) > NativeArray.get_f32(data, row * 2) do 1 else 0 end)
+      Ok(Json.encode_object(Cons(("loss", Json.encode_number(loss)), classification_metrics(labels, predictions))))
+    end
+  end
+
+end

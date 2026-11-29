@@ -1,0 +1,151 @@
+mod EncoderGradTest do
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import EncoderGrad
+  import Nn
+  import TensorCpu
+
+  pfn unwrap(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn matrix(rows: Int, cols: Int, data: List(Float)): TensorCpu.F32Matrix do
+    unwrap(TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(data)))
+  end
+
+  pfn dot(left: NativeF32Arr, right: NativeF32Arr): Float do
+    let products = List.zip_with(NativeArray.to_list_f32(left), NativeArray.to_list_f32(right), fn (a, b) -> a *. b)
+    List.fold_left(products, 0.0, fn (sum, value) -> sum +. value)
+  end
+
+  pfn perturb(m: TensorCpu.F32Matrix, i: Int, step: Float): TensorCpu.F32Matrix do
+    let (rows, cols) = TensorCpu.shape(m)
+    let data = TensorCpu.data_f32(m)
+    let shifted = NativeArray.set_f32(data, i, NativeArray.get_f32(data, i) +. step)
+    unwrap(TensorCpu.from_f32(rows, cols, shifted))
+  end
+
+  pfn matches_difference(gradient: TensorCpu.F32Matrix, evaluate: Int -> Float -> Float): Bool do
+    let data = TensorCpu.data_f32(gradient)
+    List.all(List.range(0, NativeArray.length_f32(data)), fn i ->
+      let approximation = (evaluate(i, 0.001) -. evaluate(i, -0.001)) /. 0.002
+      Math.abs(approximation -. NativeArray.get_f32(data, i)) < 0.0003)
+  end
+
+  pfn approximately(matrix: TensorCpu.F32Matrix, expected: List(Float)): Bool do
+    let data = NativeArray.to_list_f32(TensorCpu.data_f32(matrix))
+    let close = List.zip_with(data, expected, fn (value, target) -> Math.abs(value -. target) < 0.000002)
+    List.length(data) == List.length(expected) && List.all(close, fn value -> value)
+  end
+
+  test "exact GELU values and gradients match reference and central differences" do
+    let x = matrix(2, 3, [-2.0, -0.5, 0.0, 0.5, 1.0, 2.0])
+    let upstream = matrix(2, 3, [1.0, -0.5, 0.25, 2.0, -1.0, 0.75])
+    let y = unwrap(EncoderGrad.gelu_forward(x))
+    let dx = unwrap(EncoderGrad.gelu_backward(x, upstream))
+    let objective = fn input -> dot(TensorCpu.data_f32(unwrap(EncoderGrad.gelu_forward(input))), TensorCpu.data_f32(upstream))
+    assert TensorCpu.shape(y) == (2, 3)
+    assert TensorCpu.shape(dx) == (2, 3)
+    assert approximately(y, [-0.045500264, -0.15426877, 0.0, 0.34573123, 0.84134475, 1.9544997])
+    assert approximately(dx, [-0.0852318, -0.0662525, 0.125, 1.7349902, -1.0833155, 0.81392385])
+    assert matches_difference(dx, fn (i, step) -> objective(perturb(x, i, step)))
+  end
+
+  test "LayerNorm returns gradients for input, scale and bias" do
+    let x = matrix(2, 3, [0.2, -0.7, 1.1, -0.5, 0.3, 1.4])
+    let scale = matrix(1, 3, [1.5, -0.75, 0.5])
+    let bias = matrix(1, 3, [0.25, -0.5, 1.0])
+    let upstream = matrix(2, 3, [-0.8, 0.2, 0.6, 0.9, -1.2, 0.3])
+    let (dx, dscale, dbias) = unwrap(EncoderGrad.layer_norm_backward(x, scale, upstream))
+    let objective = fn (input, weight, offset) ->
+      let y = unwrap(Nn.layer_norm(TensorCpu.data_f32(input), None, TensorCpu.data_f32(weight), TensorCpu.data_f32(offset)))
+      dot(y, TensorCpu.data_f32(upstream))
+    assert TensorCpu.shape(dx) == (2, 3)
+    assert TensorCpu.shape(dscale) == (1, 3)
+    assert TensorCpu.shape(dbias) == (1, 3)
+    assert approximately(dbias, [0.1, -1.0, 0.9])
+    assert matches_difference(dx, fn (i, step) -> objective(perturb(x, i, step), scale, bias))
+    assert matches_difference(dscale, fn (i, step) -> objective(x, perturb(scale, i, step), bias))
+    assert matches_difference(dbias, fn (i, step) -> objective(x, scale, perturb(bias, i, step)))
+  end
+
+  test "LayerNorm uses BERT epsilon on constant rows" do
+    let x = matrix(1, 3, [2.0, 2.0, 2.0])
+    let scale = matrix(1, 3, [1.0, 1.0, 1.0])
+    let upstream = matrix(1, 3, [0.25, 0.0, -0.25])
+    let (dx, dscale, dbias) = unwrap(EncoderGrad.layer_norm_backward(x, scale, upstream))
+    assert approximately(dx, [250000.0, 0.0, -250000.0])
+    assert approximately(dscale, [0.0, 0.0, 0.0])
+    assert approximately(dbias, [0.25, 0.0, -0.25])
+  end
+
+  test "two-head attention gradients match central differences of bidirectional attention" do
+    let q = matrix(3, 4, [0.2, -0.5, 1.0, 0.3, -0.7, 0.4, 0.6, -0.2, 0.8, 0.1, -0.4, 0.9])
+    let k = matrix(3, 4, [-0.4, 0.1, 0.7, -0.9, 0.3, 0.5, -0.8, 0.4, 0.6, -0.2, 0.2, 0.8])
+    let v = matrix(3, 4, [0.9, 0.3, -0.6, 0.5, -0.4, 0.8, 0.4, -0.7, 0.1, -0.9, 0.7, 0.2])
+    let upstream = matrix(3, 4, [0.2, -0.6, 0.7, 0.4, -0.3, 0.8, -0.5, 0.1, 0.9, -0.2, 0.6, -0.8])
+    let (dq, dk, dv) = unwrap(EncoderGrad.attention_backward(q, k, v, 2, upstream))
+    let objective = fn (query, key, value) ->
+      let y = unwrap(Nn.encoder_attention(TensorCpu.data_f32(query), TensorCpu.data_f32(key), TensorCpu.data_f32(value), 4, 2))
+      dot(y, TensorCpu.data_f32(upstream))
+    assert TensorCpu.shape(dq) == (3, 4)
+    assert TensorCpu.shape(dk) == (3, 4)
+    assert TensorCpu.shape(dv) == (3, 4)
+    assert matches_difference(dq, fn (i, step) -> objective(perturb(q, i, step), k, v))
+    assert matches_difference(dk, fn (i, step) -> objective(q, perturb(k, i, step), v))
+    assert matches_difference(dv, fn (i, step) -> objective(q, k, perturb(v, i, step)))
+  end
+
+  test "one-token attention sends the entire gradient to its value" do
+    let q = matrix(1, 2, [0.5, -1.0])
+    let k = matrix(1, 2, [-0.5, 0.25])
+    let v = matrix(1, 2, [1.0, 2.0])
+    let upstream = matrix(1, 2, [-1.0, 0.5])
+    let (dq, dk, dv) = unwrap(EncoderGrad.attention_backward(q, k, v, 2, upstream))
+    assert approximately(dq, [0.0, 0.0])
+    assert approximately(dk, [0.0, 0.0])
+    assert approximately(dv, [-1.0, 0.5])
+  end
+
+  test "GELU and LayerNorm preserve empty batches" do
+    let empty = matrix(0, 2, [])
+    let scale = matrix(1, 2, [0.5, 1.0])
+    let (dx, dscale, dbias) = unwrap(EncoderGrad.layer_norm_backward(empty, scale, empty))
+    assert TensorCpu.shape(unwrap(EncoderGrad.gelu_forward(empty))) == (0, 2)
+    assert TensorCpu.shape(unwrap(EncoderGrad.gelu_backward(empty, empty))) == (0, 2)
+    assert TensorCpu.shape(dx) == (0, 2)
+    assert approximately(dscale, [0.0, 0.0])
+    assert approximately(dbias, [0.0, 0.0])
+  end
+
+  test "encoder gradients reject incompatible shapes and nonfinite FP32 values" do
+    let x = matrix(2, 2, [1.0, -2.0, 3.0, -4.0])
+    let scale = matrix(1, 2, [1.0, 1.0])
+    let missing_row = matrix(0, 2, [])
+    let no_features = matrix(1, 0, [])
+    let bad = matrix(2, 2, [0.0, float_nan(), 0.0, 0.0])
+    let bad_scale = matrix(1, 2, [0.0, float_infinity()])
+    let big = matrix(2, 2, [3.4e38, 3.4e38, 3.4e38, 3.4e38])
+    assert Result.is_err(EncoderGrad.gelu_forward(bad))
+    assert Result.is_err(EncoderGrad.gelu_backward(x, bad))
+    assert Result.is_err(EncoderGrad.gelu_backward(x, scale))
+    assert Result.is_err(EncoderGrad.gelu_backward(x, big))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(x, x, x))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(x, scale, scale))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(no_features, no_features, no_features))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(x, bad_scale, x))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(x, scale, bad))
+    assert Result.is_err(EncoderGrad.layer_norm_backward(x, scale, big))
+    assert Result.is_err(EncoderGrad.attention_backward(x, x, scale, 1, x))
+    assert Result.is_err(EncoderGrad.attention_backward(x, x, x, 0, x))
+    assert Result.is_err(EncoderGrad.attention_backward(x, x, x, 3, x))
+    assert Result.is_err(EncoderGrad.attention_backward(x, x, x, 1, scale))
+    assert Result.is_err(EncoderGrad.attention_backward(x, bad, x, 1, x))
+    assert Result.is_err(EncoderGrad.attention_backward(big, big, x, 1, x))
+    assert Result.is_err(EncoderGrad.attention_backward(missing_row, missing_row, missing_row, 1, missing_row))
+  end
+end

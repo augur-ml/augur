@@ -1,0 +1,71 @@
+mod HuggingFaceTest do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import HfCatalog
+  import HuggingFace
+
+  pfn expect_error(result: Result(a, String), fragment: String): Unit do
+    match result do
+      Err(message) -> Test.assert_true(String.contains(message, fragment), message)
+      Ok(_) -> panic("expected a Hugging Face error")
+    end
+  end
+
+  pfn require_file(result) do
+    match Authority.must(result) do
+      Ok(value) -> value
+      Err(_) -> panic("Hugging Face test fixture I/O failed")
+    end
+  end
+
+  test "unknown model IDs and variants fail before touching the cache" do
+    let options = { cache_dir: "", offline: false, variant: None }
+    expect_error(HuggingFace.load("unknown/example", options), "Unsupported Hugging Face model")
+    expect_error(HuggingFace.load("sentence-transformers/all-MiniLM-L6-v2",
+      { cache_dir: "", offline: false, variant: Some("q4_0") }), "Unsupported variant")
+  end
+
+  test "the catalog distinguishes encoder, decoder, and verified GGUF variants" do
+    let choices = HfCatalog.entries()
+    assert List.length(choices) == 10
+    match (HfCatalog.find("Qwen/Qwen2.5-0.5B-Instruct-GGUF", None),
+           HfCatalog.find("Qwen/Qwen2.5-0.5B-Instruct-GGUF", Some("q8_0"))) do
+      (Ok(default_entry), Ok(q8)) ->
+        assert default_entry.variant == "q4_0"
+        assert q8.variant == "q8_0"
+        assert HfCatalog.snapshot_path("cache", default_entry) != HfCatalog.snapshot_path("cache", q8)
+      _ -> assert false
+    end
+  end
+
+  test "offline loading names missing files and creates no cache directory" do
+    let cache = ".march/hf-offline-absent-" ++ int_to_string(Authority.must(System.pid()))
+    let result = HuggingFace.load("sentence-transformers/all-MiniLM-L6-v2",
+      { cache_dir: cache, offline: true, variant: None })
+    expect_error(result, "model.safetensors (missing)")
+    expect_error(result, "tokenizer.json (missing)")
+    assert !Authority.must(Dir.exists(cache))
+  end
+
+  test "offline loading reports checksum failures and preserves the cached file" do
+    let cache = ".march/hf-offline-corrupt-" ++ int_to_string(Authority.must(System.pid()))
+    let id = "sentence-transformers/all-MiniLM-L6-v2"
+    match HfCatalog.find(id, None) do
+      Err(message) -> panic(message)
+      Ok(entry) ->
+        let directory = HfCatalog.snapshot_path(cache, entry)
+        let file = Path.join(directory, "config.json")
+        let _ = require_file(Dir.mkdir_p(directory))
+        let _ = require_file(File.write(file, "corrupt config"))
+        expect_error(HuggingFace.load(id, { cache_dir: cache, offline: true, variant: None }),
+          "config.json (checksum mismatch)")
+        assert require_file(File.read(file)) == "corrupt config"
+        let _ = require_file(Dir.rm_rf(cache))
+        ()
+    end
+  end
+end

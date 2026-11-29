@@ -1,0 +1,66 @@
+mod NnTest do
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Nn
+  import TensorCpu
+
+  pfn matrix(rows: Int, cols: Int, data: List(Float)): TensorCpu.F32Matrix do
+    match TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(data)) do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn values(array: NativeF32Arr): List(Float) do
+    NativeArray.to_list_f32(array)
+  end
+
+  test "linear uses output-by-input weights and adds bias per row" do
+    let x = matrix(2, 2, [1.0, 2.0, 3.0, 4.0])
+    let w = matrix(2, 2, [2.0, 0.0, -1.0, 1.0])
+    let bias = NativeArray.from_list_f32([1.0, -2.0])
+    let projected = Nn.linear_forward(x, w, Some(bias))
+    let entries = fn result -> Result.map(result, fn m -> values(TensorCpu.data_f32(m)))
+    assert Result.map(projected, TensorCpu.shape) == Ok((2, 2))
+    assert entries(projected) == Ok([3.0, -1.0, 7.0, -1.0])
+    assert entries(Nn.linear_forward(x, w, None)) == Ok([2.0, 1.0, 6.0, 1.0])
+    assert Result.is_err(Nn.linear_forward(x, w, Some(NativeArray.from_list_f32([1.0]))))
+    assert Result.is_err(Nn.linear_forward(x, matrix(1, 3, [0.0, 0.0, 0.0]), None))
+    assert Result.map(Nn.linear_forward(x, matrix(0, 2, []), Some(NativeArray.from_list_f32([]))),
+                      TensorCpu.shape) == Ok((2, 0))
+  end
+
+  test "layer norm adds the residual before normalization" do
+    let x = NativeArray.from_list_f32([1.0, 3.0])
+    let residual = NativeArray.from_list_f32([1.0, -1.0])
+    let scale = NativeArray.from_list_f32([1.0, 1.0])
+    let bias = NativeArray.from_list_f32([-2.0, 2.0])
+    assert Result.map(Nn.layer_norm(x, Some(residual), scale, bias), values) == Ok([-2.0, 2.0])
+    assert Result.is_err(Nn.layer_norm(x, None, scale, NativeArray.from_list_f32([0.0])))
+  end
+
+  test "RMS norm normalizes each head and validates the group count" do
+    let x = NativeArray.from_list_f32([2.0, 2.0, -3.0, -3.0])
+    let scale = NativeArray.from_list_f32([2.0, 3.0])
+    assert Result.map(Nn.rms_norm(x, scale, 0.000000000001, 2), values) == Ok([2.0, 3.0, -2.0, -3.0])
+    assert Result.is_err(Nn.rms_norm(x, scale, 0.000001, 3))
+  end
+
+  test "encoder and causal attention expose the expected keys" do
+    let q = NativeArray.from_list_f32([0.0, 0.0])
+    let v = NativeArray.from_list_f32([2.0, 6.0])
+    let last = NativeArray.from_list_f32([0.0])
+    assert Result.map(Nn.encoder_attention(q, q, v, 1, 1), values) == Ok([4.0, 4.0])
+    assert Result.map(Nn.causal_attention(q, q, v, 1, 1, 1), values) == Ok([2.0, 4.0])
+    assert Result.map(Nn.causal_attention(last, q, v, 1, 1, 1), values) == Ok([4.0])
+  end
+
+  test "attention validates head counts and widths before dispatch" do
+    let q = NativeArray.from_list_f32([0.0, 0.0])
+    assert Result.is_err(Nn.encoder_attention(q, q, q, 2, 0))
+    assert Result.is_err(Nn.encoder_attention(q, q, q, 2, 3))
+    assert Result.is_err(Nn.causal_attention(q, q, q, 3, 2, 1))
+    assert Result.is_err(Nn.causal_attention(q, q, q, 1, 1, 129))
+  end
+end

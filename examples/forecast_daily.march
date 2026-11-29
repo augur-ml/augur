@@ -1,0 +1,119 @@
+-- The JSON input uses UTC days since 1970-01-01 for observations,
+-- prediction dates, changepoints, and event dates.
+mod ForecastDaily do
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Process
+  import Forecast
+
+  pfn required(input: JsonValue, name: String, decode: (JsonValue -> Result(a, String))): Result(a, String) do
+    match Json.get(input, name) do
+      Some(value) -> Result.map_err(decode(value), fn message -> name ++ ": " ++ message)
+      None -> Err("Missing JSON field " ++ name)
+    end
+  end
+
+  pfn optional(input: JsonValue, name: String, decode: (JsonValue -> Result(a, String)), fallback: a): Result(a, String) do
+    match Json.get(input, name) do
+      Some(value) -> Result.map_err(decode(value), fn message -> name ++ ": " ++ message)
+      None -> Ok(fallback)
+    end
+  end
+
+  pfn array(input: JsonValue, decode: (JsonValue -> Result(a, String))): Result(List(a), String) do
+    match input do
+      Array(items) -> Result.collect(List.map(items, decode))
+      _ -> Err("expected a JSON array")
+    end
+  end
+
+  pfn int_value(input: JsonValue): Result(Int, String) do
+    match input do
+      Number(value) when value >= -9007199254740991.0 && value <= 9007199254740991.0 ->
+        let whole = float_to_int(value)
+        if int_to_float(whole) == value do Ok(whole) else Err("expected an integer") end
+      _ -> Err("expected an integer")
+    end
+  end
+
+  pfn number(input: JsonValue): Result(Float, String) do
+    match input do
+      Number(value) -> Ok(value)
+      _ -> Err("expected a number")
+    end
+  end
+
+  pfn string_value(input: JsonValue): Result(String, String) do
+    match input do
+      Str(value) -> Ok(value)
+      _ -> Err("expected a string")
+    end
+  end
+
+  pfn day_list(input: JsonValue): Result(List(Int), String) do
+    array(input, int_value)
+  end
+
+  pfn observation(input: JsonValue): Result(Forecast.Observation, String) do
+    let? day = required(input, "day", int_value)
+    let? value = required(input, "value", number)
+    Ok({ day: day, value: value })
+  end
+
+  pfn event(input: JsonValue): Result(Forecast.ForecastEvent, String) do
+    let? name = required(input, "name", string_value)
+    let? days = required(input, "days", day_list)
+    Ok({ name: name, days: days })
+  end
+
+  pfn options(input: JsonValue): Result(Forecast.Options, String) do
+    match input do
+      Object(_) ->
+        let defaults = Forecast.default_options()
+        let? changepoints = optional(input, "changepoints", day_list, defaults.changepoints)
+        let? weekly_order = optional(input, "weekly_order", int_value, defaults.weekly_order)
+        let? yearly_order = optional(input, "yearly_order", int_value, defaults.yearly_order)
+        let? ridge = optional(input, "ridge", number, defaults.ridge)
+        let? events = optional(input, "events", fn value -> array(value, event), defaults.events)
+        Ok({ changepoints: changepoints, weekly_order: weekly_order, yearly_order: yearly_order,
+             ridge: ridge, events: events })
+      _ -> Err("expected a JSON object")
+    end
+  end
+
+  pfn json_number(value: Float): String do
+    let rendered = Json.to_string(Json.encode_number(value))
+    -- March's Float formatter can round a value to an integer with a trailing dot.
+    if String.ends_with(rendered, ".") do rendered ++ "0" else rendered end
+  end
+
+  pfn encode_prediction(row: Forecast.Prediction): String do
+    "{\"day\":" ++ int_to_string(row.day) ++ ",\"value\":" ++ json_number(row.value) ++
+      ",\"trend\":" ++ json_number(row.trend) ++ ",\"weekly\":" ++ json_number(row.weekly) ++
+      ",\"yearly\":" ++ json_number(row.yearly) ++ ",\"events\":" ++ json_number(row.events) ++ "}"
+  end
+
+  pfn run(path: String): Result(List(Forecast.Prediction), String) do
+    let? read = Result.map_err(File.read(path), Authority.describe)
+    let? text = Result.map_err(read, fn _ -> "Could not read forecast input file " ++ path)
+    let? input = Json.parse(text)
+    let? observations = required(input, "observations", fn value -> array(value, observation))
+    let? configuration = optional(input, "options", options, Forecast.default_options())
+    let? days = required(input, "days", day_list)
+    let? model = Forecast.fit(observations, configuration)
+    Forecast.predict(model, days)
+  end
+
+  fn main(): Unit do
+    let result = match List.drop(Authority.must(System.argv()), 1) do
+      Cons(path, Nil) -> run(path)
+      _ -> Err("Usage: forge run --compiled examples/forecast_daily.march -- INPUT.json")
+    end
+    match result do
+      Ok(rows) -> Authority.must(IO.puts("[" ++ String.join(List.map(rows, encode_prediction), ",") ++ "]"))
+      Err(message) ->
+        Authority.must(IO.warn(message))
+        Authority.must(System.exit(1))
+    end
+  end
+end

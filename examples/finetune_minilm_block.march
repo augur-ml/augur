@@ -1,0 +1,181 @@
+mod FinetuneMiniLmBlock do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import MiniLm
+  import MiniLmTraining
+  import Sst2Experiment
+  import TensorCpu
+
+  ptype Feature = { tokens: TensorCpu.F32Matrix, label: Int }
+  ptype Settings = { batch_size: Int, epochs: Int, encoder_rate: Float, head_rate: Float }
+  ptype Progress = { parameters: MiniLmTraining.Parameters, steps: Int, loss: Float }
+
+  pfn encode(prefix: MiniLm.FrozenPrefix, samples: List(Sst2Experiment.Sample)): Result(List(Feature), String) do
+    Result.collect(List.map(samples, fn sample ->
+      let tokens = MiniLm.frozen_features(prefix, sample.sentence)
+      let? value = Result.map_err(tokens, fn message -> "MiniLM row " ++ int_to_string(sample.id) ++ ": " ++ message)
+      Ok({ tokens: value, label: sample.label })))
+  end
+
+  pfn collect_rows(features: List(Feature), width: Int,
+                   forward: TensorCpu.F32Matrix -> Result(TensorCpu.F32Matrix, String))
+      : Result(TensorCpu.F32Matrix, String) do
+    let? rows = Result.collect(List.map(features, fn sample ->
+      Result.map(forward(sample.tokens), fn matrix -> NativeArray.to_list_f32(TensorCpu.data_f32(matrix)))))
+    TensorCpu.from_f32(List.length(rows), width, NativeArray.from_list_f32(List.concat(rows)))
+  end
+
+  pfn interleave(left: List(Feature), right: List(Feature), reversed: List(Feature)): List(Feature) do
+    match (left, right) do
+      (Cons(a, rest_a), Cons(b, rest_b)) -> interleave(rest_a, rest_b, Cons(b, Cons(a, reversed)))
+      (Nil, _) -> List.append(List.reverse(reversed), right)
+      (_, Nil) -> List.append(List.reverse(reversed), left)
+    end
+  end
+
+  pfn update_batches(samples: List(Feature), settings: Settings, run: Progress): Result(Progress, String) do
+    match samples do
+      Nil -> Ok(run)
+      _ ->
+        let (batch, rest) = List.split_at(samples, settings.batch_size)
+        let inputs = List.map(batch, fn sample -> (sample.tokens, sample.label))
+        let? (loss, updated) = MiniLmTraining.step(run.parameters, inputs, settings.encoder_rate, settings.head_rate)
+        update_batches(rest, settings, { parameters: updated, steps: run.steps + 1, loss: loss })
+    end
+  end
+
+  pfn update_epochs(samples: List(Feature), settings: Settings, epochs: Int, run: Progress): Result(Progress, String) do
+    if epochs == 0 do
+      Ok(run)
+    else
+      let? updated = update_batches(samples, settings, run)
+      update_epochs(samples, settings, epochs - 1, updated)
+    end
+  end
+
+  pfn output_bias_delta(before: MiniLmTraining.Parameters, after: MiniLmTraining.Parameters): Result(Float, String) do
+    match (MiniLmTraining.parameter(before, "output_norm.bias"), MiniLmTraining.parameter(after, "output_norm.bias")) do
+      (Some(x), Some(y)) ->
+        let differences = NativeArray.map2_f32(TensorCpu.data_f32(x), TensorCpu.data_f32(y), fn (a, b) -> Math.abs(a -. b))
+        Ok(NativeArray.fold_f32(differences, 0.0, fn (largest, delta) -> if delta > largest do delta else largest end))
+      _ -> Err("Missing the final encoder normalization bias")
+    end
+  end
+
+  pfn max_tokens(samples: List(Feature)): Int do
+    List.fold_left(samples, 0, fn (largest, sample) ->
+      let (tokens, _) = TensorCpu.shape(sample.tokens)
+      if tokens > largest do tokens else largest end)
+  end
+
+  pfn run(model_dir: String, train_path: String, validation_path: String, settings: Settings): Result(JsonValue, String) do
+    let? training_rows = Sst2Experiment.read_split(train_path)
+    let? validation_rows = Sst2Experiment.read_split(validation_path)
+    let? _ = if Sst2Experiment.same_split(training_rows, validation_rows) do
+      Err("Training and validation splits must be different")
+    else Ok(()) end
+    let? model = MiniLm.load(model_dir)
+    let? (prefix, last_block) = MiniLm.split_last_block(model)
+    let? encoder = MiniLmTraining.encoder_parameters(last_block)
+    let? training = encode(prefix, training_rows)
+    let? validation = encode(prefix, validation_rows)
+    let training_labels = List.map(training, fn sample -> sample.label)
+    let validation_labels = List.map(validation, fn sample -> sample.label)
+    let? train_vectors = collect_rows(training, 384, fn tokens -> MiniLmTraining.embedding(encoder, tokens))
+    let? val_vectors = collect_rows(validation, 384, fn tokens -> MiniLmTraining.embedding(encoder, tokens))
+    let? initial_head = Sst2Experiment.initial_head()
+    let? trained_head = Sst2Experiment.optimize(train_vectors, training_labels, initial_head, 0.5, 200)
+    let? fixed_logits = Sst2Experiment.logits(val_vectors, trained_head)
+    let? baseline = Sst2Experiment.score(fixed_logits, validation_labels)
+    let? initial_parameters = MiniLmTraining.with_head(encoder, trained_head.weight, trained_head.bias)
+    -- Sampling a fixed quota for each label leaves a one-label tail. Keep
+    -- every row and alternate classes before taking consecutive mini-batches.
+    let (negative, positive) = List.partition(training, fn sample -> sample.label == 0)
+    let ordered = interleave(negative, positive, [])
+    let started = System.monotonic_time()
+    let? tuned = update_epochs(ordered, settings, settings.epochs,
+                               { parameters: initial_parameters, steps: 0, loss: 0.0 })
+    let elapsed = System.monotonic_time() - started
+    let? tuned_logits = collect_rows(validation, 2, fn tokens -> MiniLmTraining.logits(tuned.parameters, tokens))
+    let? evaluation = Sst2Experiment.score(tuned_logits, validation_labels)
+    let? changed = output_bias_delta(initial_parameters, tuned.parameters)
+    Ok(Json.encode_object([
+      ("settings", Json.encode_object([
+        ("training_rows", Json.encode_int(List.length(training))),
+        ("validation_rows", Json.encode_int(List.length(validation))),
+        ("maximum_training_tokens", Json.encode_int(max_tokens(training))),
+        ("maximum_validation_tokens", Json.encode_int(max_tokens(validation))),
+        ("batch_size", Json.encode_int(settings.batch_size)),
+        ("batch_order", Json.encode_string("alternating labels")),
+        ("epochs", Json.encode_int(settings.epochs)),
+        ("encoder_rate", Json.encode_number(settings.encoder_rate)),
+        ("head_rate", Json.encode_number(settings.head_rate)),
+        ("frozen_head_steps", Json.encode_int(200)),
+        ("frozen_head_learning_rate", Json.encode_number(0.5))
+      ])),
+      ("frozen_validation", baseline),
+      ("finetuned_validation", evaluation),
+      ("finetune_steps", Json.encode_int(tuned.steps)),
+      ("last_batch_loss", Json.encode_number(tuned.loss)),
+      ("last_block_norm_bias_max_change", Json.encode_number(changed)),
+      ("training_ms", Json.encode_int(elapsed)),
+      ("mean_step_ms", Json.encode_number(int_to_float(elapsed) /. int_to_float(tuned.steps))),
+      ("peak_rss_bytes", Json.encode_int(System.mem_peak_bytes()))
+    ]))
+  end
+
+  pfn positive_int(text: String): Result(Int, String) do
+    match string_to_int(text) do
+      Some(value) when value > 0 && int_to_string(value) == text -> Ok(value)
+      _ -> Err("Expected a positive integer, got " ++ text)
+    end
+  end
+
+  pfn learning_rate(text: String): Result(Float, String) do
+    match string_to_float(text) do
+      Some(value) when value >= 0.0 && value <= 1.7976931348623157e308 -> Ok(value)
+      _ -> Err("Expected a finite nonnegative learning rate, got " ++ text)
+    end
+  end
+
+  pfn parse(args: List(String), settings: Settings): Result(Settings, String) do
+    match args do
+      Nil -> Ok(settings)
+      Cons("--batch-size", Cons(value, rest)) ->
+        let? count = positive_int(value)
+        parse(rest, { settings with batch_size: count })
+      Cons("--epochs", Cons(value, rest)) ->
+        let? count = positive_int(value)
+        parse(rest, { settings with epochs: count })
+      Cons("--encoder-rate", Cons(value, rest)) ->
+        let? rate = learning_rate(value)
+        parse(rest, { settings with encoder_rate: rate })
+      Cons("--head-rate", Cons(value, rest)) ->
+        let? rate = learning_rate(value)
+        parse(rest, { settings with head_rate: rate })
+      _ -> Err("Invalid MiniLM fine-tuning option")
+    end
+  end
+
+  pfn from_args(args: List(String)): Result(JsonValue, String) do
+    match args do
+      Cons(_, Cons(model, Cons(training, Cons(validation, rest)))) ->
+        let? settings = parse(rest, { batch_size: 16, epochs: 1, encoder_rate: 0.01, head_rate: 0.05 })
+        run(model, training, validation, settings)
+      _ -> Err("Usage: finetune_minilm_block MINILM_DIR TRAIN_JSONL VALIDATION_JSONL [--batch-size N] [--epochs N] [--encoder-rate RATE] [--head-rate RATE]")
+    end
+  end
+
+  fn main(): Unit do
+    match from_args(Authority.must(System.argv())) do
+      Ok(report) -> Authority.must(println(Json.to_string(report)))
+      Err(message) ->
+        Authority.must(IO.warn(message))
+        Authority.must(System.exit(1))
+    end
+  end
+end

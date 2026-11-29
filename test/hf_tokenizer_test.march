@@ -1,0 +1,132 @@
+mod HfTokenizerTest do
+
+  needs IO.FileRead
+  needs IO.Foreign
+
+  use HfTokenizer
+
+  pfn require_ok(result : Result(a, String)) : a do
+    match result do
+    Ok(value) -> value
+    Err(message) -> panic(message)
+    end
+  end
+
+  test "tokenizer JSON supplies BERT normalization, WordPiece, and special tokens" do
+    let tokenizer = require_ok(HfTokenizer.load("test/fixtures/hf_tokenizer.json"))
+    let ids = require_ok(HfTokenizer.encode(tokenizer, "HELLO, Café 中国 playing!"))
+    assert ids == [101, 7592, 1010, 7668, 1746, 1799, 2377, 2075, 999, 102]
+  end
+
+  test "BERT vocab supplies uncased WordPiece tokenization and special tokens" do
+    let tokenizer = require_ok(HfTokenizer.load_bert_vocab("test/fixtures/bert_vocab.txt", 32))
+    assert HfTokenizer.encode(tokenizer, "HELLO, Café 中国 playing! 🙂") == Ok([2, 5, 6, 7, 8, 9, 10, 11, 12, 1, 3])
+    assert HfTokenizer.encode_raw(tokenizer, "[MASK] HELLO") == Ok([4, 5])
+    assert HfTokenizer.decode(tokenizer, [2, 5, 6, 7, 10, 11, 12, 3]) == Ok("hello, cafe playing!")
+  end
+
+  test "BERT vocab limit includes CLS and SEP" do
+    let path = "test/fixtures/bert_vocab.txt"
+    let tokenizer = require_ok(HfTokenizer.load_bert_vocab(path, 3))
+    assert HfTokenizer.encode(tokenizer, "hello hello") == Ok([2, 5, 3])
+    let specials = require_ok(HfTokenizer.load_bert_vocab(path, 2))
+    assert HfTokenizer.encode(specials, "hello") == Ok([2, 3])
+    assert Result.is_err(HfTokenizer.load_bert_vocab(path, 1))
+  end
+
+  test "BERT vocab reports a missing special token with the file path" do
+    let path = "test/fixtures/malformed_tokenizer.json"
+    match HfTokenizer.load_bert_vocab(path, 32) do
+    Err(message) ->
+      assert String.contains(message, path)
+      assert String.contains(message, "[UNK]")
+    Ok(_) -> panic("expected a missing special token")
+    end
+  end
+
+  test "tokenizer truncates at 256 tokens including CLS and SEP" do
+    let tokenizer = require_ok(HfTokenizer.load("test/fixtures/hf_tokenizer.json"))
+    let ids = require_ok(HfTokenizer.encode(tokenizer, String.repeat("hello ", 300)))
+    assert ids == List.append([101], List.append(List.repeat(7592, 254), [102]))
+  end
+
+  test "tokenizer honors a 512-token limit including CLS and SEP" do
+    let tokenizer = require_ok(HfTokenizer.load_with_limit("test/fixtures/hf_tokenizer.json", 512))
+    let ids = require_ok(HfTokenizer.encode(tokenizer, String.repeat("hello ", 600)))
+    assert ids == List.append([101], List.append(List.repeat(7592, 510), [102]))
+  end
+
+  test "tokenizer encodes empty input as CLS and SEP" do
+    let tokenizer = require_ok(HfTokenizer.load("test/fixtures/hf_tokenizer.json"))
+    assert HfTokenizer.encode(tokenizer, "") == Ok([101, 102])
+  end
+
+  test "pair encoding inserts BERT separators and assigns token types to both segments" do
+    let tokenizer = require_ok(HfTokenizer.load("test/fixtures/hf_tokenizer.json"))
+    let (ids, types) = require_ok(HfTokenizer.encode_pair(tokenizer, "HELLO, Café", "中国 playing!"))
+    assert ids == [101, 7592, 1010, 7668, 102, 1746, 1799, 2377, 2075, 999, 102]
+    assert types == [0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]
+  end
+
+  test "pair encoding truncates the longer segment within a shared limit" do
+    let tokenizer = require_ok(HfTokenizer.load_with_limit("test/fixtures/hf_tokenizer.json", 7))
+    assert HfTokenizer.encode_pair(tokenizer, "hello cafe", "world playing! hello") ==
+      Ok(([101, 7592, 7668, 102, 2088, 2377, 102], [0, 0, 0, 0, 1, 1, 1]))
+  end
+
+  test "a three-token pair limit keeps only CLS and both SEP tokens" do
+    let tokenizer = require_ok(HfTokenizer.load_with_limit("test/fixtures/hf_tokenizer.json", 3))
+    assert HfTokenizer.encode_pair(tokenizer, "hello", "world") ==
+      Ok(([101, 102, 102], [0, 0, 1]))
+  end
+
+  test "a two-token limit keeps only CLS and SEP" do
+    let path = "test/fixtures/hf_tokenizer.json"
+    let tokenizer = require_ok(HfTokenizer.load_with_limit(path, 2))
+    assert HfTokenizer.encode(tokenizer, "hello") == Ok([101, 102])
+    assert Result.is_err(HfTokenizer.load_with_limit(path, 1))
+  end
+
+  test "pair encoding reports when its special tokens exceed the limit" do
+    let tokenizer = require_ok(HfTokenizer.load_with_limit("test/fixtures/hf_tokenizer.json", 2))
+    match HfTokenizer.encode_pair(tokenizer, "hello", "world") do
+    Err(message) -> assert String.contains(message, "special tokens")
+    Ok(_) -> panic("expected the pair to exceed the limit")
+    end
+  end
+
+  test "tokenizer reports an unreadable file" do
+    assert Result.is_err(HfTokenizer.load("test/fixtures/missing-tokenizer.json"))
+  end
+
+  test "tokenizer reports a malformed tokenizer file" do
+    assert Result.is_err(HfTokenizer.load("test/fixtures/malformed_tokenizer.json"))
+  end
+
+  test "raw tokenizer keeps explicit special tokens without adding any" do
+    let tokenizer = require_ok(HfTokenizer.load_raw("test/fixtures/hf_tokenizer.json"))
+    assert HfTokenizer.encode_raw(tokenizer, "") == Ok([])
+    assert HfTokenizer.encode_raw(tokenizer, "hello") == Ok([7592])
+    assert HfTokenizer.encode_raw(tokenizer, "[CLS] HELLO [SEP]") == Ok([101, 7592, 102])
+  end
+
+  test "raw tokenizer disables truncation and padding" do
+    let tokenizer = require_ok(HfTokenizer.load_raw("test/fixtures/hf_tokenizer.json"))
+    let ids =
+      require_ok(HfTokenizer.encode_raw(tokenizer, String.repeat("hello ", 300)))
+    assert ids == List.repeat(7592, 300)
+  end
+
+  test "tokenizer decodes text and skips special tokens" do
+    let tokenizer = require_ok(HfTokenizer.load_raw("test/fixtures/hf_tokenizer.json"))
+    assert HfTokenizer.decode(tokenizer, []) == Ok("")
+    assert HfTokenizer.decode(tokenizer, [101, 7592, 1010, 7668, 102]) == Ok("hello, cafe")
+  end
+
+  test "tokenizer rejects token IDs outside the unsigned 32-bit range" do
+    let tokenizer = require_ok(HfTokenizer.load_raw("test/fixtures/hf_tokenizer.json"))
+    assert Result.is_err(HfTokenizer.decode(tokenizer, [-1]))
+    assert Result.is_err(HfTokenizer.decode(tokenizer, [4294967296]))
+  end
+
+end

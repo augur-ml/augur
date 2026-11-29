@@ -1,0 +1,162 @@
+mod TrainTest do
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Nn
+  import TensorCpu
+  import Train
+
+  pfn unwrap(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn matrix(rows: Int, cols: Int, data: List(Float)): TensorCpu.F32Matrix do
+    unwrap(TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(data)))
+  end
+
+  pfn values(matrix: TensorCpu.F32Matrix): List(Float) do
+    NativeArray.to_list_f32(TensorCpu.data_f32(matrix))
+  end
+
+  pfn perturb(array: NativeF32Arr, i: Int, step: Float): NativeF32Arr do
+    NativeArray.set_f32(array, i, NativeArray.get_f32(array, i) +. step)
+  end
+
+  pfn perturb_matrix(m: TensorCpu.F32Matrix, i: Int, step: Float): TensorCpu.F32Matrix do
+    let (rows, cols) = TensorCpu.shape(m)
+    unwrap(TensorCpu.from_f32(rows, cols, perturb(TensorCpu.data_f32(m), i, step)))
+  end
+
+  pfn objective(x: TensorCpu.F32Matrix, w: TensorCpu.F32Matrix, bias: NativeF32Arr,
+                 g: TensorCpu.F32Matrix): Float do
+    let logits = unwrap(Nn.linear_forward(x, w, Some(bias)))
+    let products = List.zip_with(values(logits), values(g), fn (a, b) -> a *. b)
+    List.fold_left(products, 0.0, fn (sum, elem) -> sum +. elem)
+  end
+
+  pfn matches_difference(gradient: NativeF32Arr, evaluate: Int -> Float -> Float): Bool do
+    List.all(List.range(0, NativeArray.length_f32(gradient)), fn i ->
+      let approximation = (evaluate(i, 0.001) -. evaluate(i, -0.001)) /. 0.002
+      Math.abs(approximation -. NativeArray.get_f32(gradient, i)) < 0.002)
+  end
+
+  test "linear backward matches reference gradients and central differences" do
+    let x = matrix(2, 2, [1.0, 2.0, 3.0, 4.0])
+    let w = matrix(2, 2, [2.0, 0.0, -1.0, 1.0])
+    let b = NativeArray.from_list_f32([1.0, -2.0])
+    let g = matrix(2, 2, [1.0, 2.0, 3.0, 4.0])
+    let (dx, dw, db) = unwrap(Train.linear_backward(x, w, g, true))
+    assert TensorCpu.shape(dx) == TensorCpu.shape(x)
+    assert TensorCpu.shape(dw) == TensorCpu.shape(w)
+    assert values(dx) == [0.0, 2.0, 2.0, 4.0]
+    assert values(dw) == [10.0, 14.0, 14.0, 20.0]
+    assert matches_difference(TensorCpu.data_f32(dx), fn (i, step) -> objective(perturb_matrix(x, i, step), w, b, g))
+    assert matches_difference(TensorCpu.data_f32(dw), fn (i, step) -> objective(x, perturb_matrix(w, i, step), b, g))
+    match db do
+      Some(bias) ->
+        assert NativeArray.to_list_f32(bias) == [4.0, 6.0]
+        assert matches_difference(bias, fn (i, step) -> objective(x, w, perturb(b, i, step), g))
+      None -> assert false
+    end
+    let (_, _, no_bias) = unwrap(Train.linear_backward(x, w, g, false))
+    assert Option.is_none(no_bias)
+  end
+
+  test "linear backward checks batch, input and output widths" do
+    let x = matrix(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let w = matrix(1, 3, [1.0, 2.0, 3.0])
+    assert Result.is_err(Train.linear_backward(x, w, matrix(1, 1, [1.0]), false))
+    assert Result.is_err(Train.linear_backward(x, w, matrix(2, 2, [0.0, 0.0, 0.0, 0.0]), false))
+    assert Result.is_err(Train.linear_backward(x, matrix(1, 2, [1.0, 2.0]), matrix(2, 1, [1.0, 2.0]), false))
+  end
+
+  test "linear backward handles a large empty batch layout without allocating rows" do
+    let input = matrix(2147483647, 0, [])
+    let weight = matrix(0, 0, [])
+    let (dx, dw, db) = unwrap(Train.linear_backward(input, weight, input, true))
+    assert TensorCpu.shape(dx) == (2147483647, 0)
+    assert TensorCpu.shape(dw) == (0, 0)
+    assert Option.map(db, NativeArray.length_f32) == Some(0)
+  end
+
+  test "cross entropy returns stable mean loss and gradient for large logits" do
+    let (loss, gradient) = unwrap(Train.cross_entropy(matrix(2, 2, [1000.0, 1000.0, 1000.0, -1000.0]), [0, 1]))
+    assert Math.abs(loss -. 1000.34657359028) < 0.000001
+    assert TensorCpu.shape(gradient) == (2, 2)
+    assert values(gradient) == [-0.25, 0.25, 0.5, -0.5]
+  end
+
+  test "cross entropy retains the small loss and both gradients for a confident correct prediction" do
+    let (loss, gradient) = unwrap(Train.cross_entropy(matrix(1, 2, [0.0, -40.0]), [0]))
+    let entries = TensorCpu.data_f32(gradient)
+    let expected = 4.24835425529e-18
+    assert Math.abs(loss -. expected) < 1.0e-24
+    assert Math.abs(NativeArray.get_f32(entries, 0) +. expected) < 1.0e-24
+    assert Math.abs(NativeArray.get_f32(entries, 1) -. expected) < 1.0e-24
+  end
+
+  test "cross entropy rejects invalid targets, empty dimensions and nonfinite logits" do
+    let valid = matrix(1, 2, [0.0, 0.0])
+    assert Result.is_err(Train.cross_entropy(valid, []))
+    assert Result.is_err(Train.cross_entropy(valid, [0, 1]))
+    assert Result.is_err(Train.cross_entropy(valid, [-1]))
+    assert Result.is_err(Train.cross_entropy(valid, [2]))
+    assert Result.is_err(Train.cross_entropy(matrix(0, 2, []), []))
+    assert Result.is_err(Train.cross_entropy(matrix(1, 0, []), [0]))
+    assert Result.is_err(Train.cross_entropy(matrix(1, 2, [0.0, float_nan()]), [0]))
+    assert Result.is_err(Train.cross_entropy(matrix(1, 2, [0.0, float_infinity()]), [0]))
+  end
+
+  test "SGD returns an updated matrix and preserves the input parameter" do
+    let parameter = matrix(1, 2, [1.0, -2.0])
+    let gradient = matrix(1, 2, [0.5, -1.0])
+    let updated = unwrap(Train.sgd(parameter, gradient, 0.5))
+    assert TensorCpu.shape(updated) == (1, 2)
+    assert values(updated) == [0.75, -1.5]
+    assert values(parameter) == [1.0, -2.0]
+  end
+
+  test "SGD rejects invalid rates, shapes, nonfinite operands and overflow" do
+    let parameter = matrix(1, 2, [1.0, 2.0])
+    let gradient = matrix(1, 2, [0.5, -1.0])
+    assert Result.is_err(Train.sgd(parameter, gradient, -0.25))
+    assert Result.is_err(Train.sgd(parameter, gradient, float_nan()))
+    assert Result.is_err(Train.sgd(parameter, gradient, float_infinity()))
+    assert Result.is_err(Train.sgd(parameter, matrix(2, 1, [0.0, 0.0]), 0.25))
+    assert Result.is_err(Train.sgd(parameter, matrix(1, 2, [0.0, float_nan()]), 0.25))
+    assert Result.is_err(Train.sgd(matrix(1, 2, [0.0, float_infinity()]), gradient, 0.25))
+    assert Result.is_err(Train.sgd(parameter, gradient, 1.0e40))
+  end
+
+  pfn fit(x: TensorCpu.F32Matrix, targets: List(Int), w: TensorCpu.F32Matrix, bias: TensorCpu.F32Matrix,
+           steps: Int): (TensorCpu.F32Matrix, TensorCpu.F32Matrix) do
+    if steps == 0 do
+      (w, bias)
+    else
+      let logits = unwrap(Nn.linear_forward(x, w, Some(TensorCpu.data_f32(bias))))
+      let (_, g) = unwrap(Train.cross_entropy(logits, targets))
+      let (_, dw, db) = unwrap(Train.linear_backward(x, w, g, true))
+      let bias_values = match db do Some(data) -> data | None -> panic("missing bias gradient") end
+      let bias_gradient = unwrap(TensorCpu.from_f32(1, 2, bias_values))
+      let next_w = unwrap(Train.sgd(w, dw, 0.25))
+      let next_bias = unwrap(Train.sgd(bias, bias_gradient, 0.25))
+      fit(x, targets, next_w, next_bias, steps - 1)
+    end
+  end
+
+  test "SGD learns a two-class classifier from zero weights" do
+    let x = matrix(4, 2, [-2.0, 0.0, -1.0, 0.0, 1.0, 0.0, 2.0, 0.0])
+    let targets = [0, 0, 1, 1]
+    let (weights, bias) = fit(x, targets, matrix(2, 2, [0.0, 0.0, 0.0, 0.0]), matrix(1, 2, [0.0, 0.0]), 40)
+    let train_logits = unwrap(Nn.linear_forward(x, weights, Some(TensorCpu.data_f32(bias))))
+    let (loss, _) = unwrap(Train.cross_entropy(train_logits, targets))
+    assert loss < 0.1
+    let held_out = matrix(2, 2, [-1.5, 0.0, 1.5, 0.0])
+    let logits = TensorCpu.data_f32(unwrap(Nn.linear_forward(held_out, weights, Some(TensorCpu.data_f32(bias)))))
+    assert NativeArray.get_f32(logits, 0) > NativeArray.get_f32(logits, 1)
+    assert NativeArray.get_f32(logits, 2) < NativeArray.get_f32(logits, 3)
+  end
+end

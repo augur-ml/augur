@@ -1,0 +1,146 @@
+mod Train do
+  cap verified
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import TensorCpu
+
+  pfn finite(value: Float): Bool do
+    !float_is_nan(value) && !float_is_infinite(value)
+  end
+
+  pfn all_finite(data: NativeF32Arr): Bool do
+    NativeArray.fold_f32(data, true, fn (valid, value) -> valid && finite(value))
+  end
+
+  pfn sum_column(data: NativeF32Arr, index: Int, length: Int, stride: Int, sum: Float): Float do
+    if index >= length do
+      sum
+    else
+      sum_column(data, index + stride, length, stride, sum +. NativeArray.get_f32(data, index))
+    end
+  end
+
+  pfn sum_rows(matrix: TensorCpu.F32Matrix): NativeF32Arr do
+    let (_, cols) = TensorCpu.shape(matrix)
+    let data = TensorCpu.data_f32(matrix)
+    let length = NativeArray.length_f32(data)
+    let sums = List.map(List.range(0, cols), fn col -> sum_column(data, col, length, cols, 0.0))
+    NativeArray.from_list_f32(sums)
+  end
+
+  doc """
+  Return gradients for the input, the output-by-input weights, and the optional bias.
+  The upstream gradient has one row per input row and one column per output feature.
+  """
+  fn linear_backward(x: TensorCpu.F32Matrix, weight: TensorCpu.F32Matrix,
+                     upstream: TensorCpu.F32Matrix, has_bias: Bool)
+      : Result((TensorCpu.F32Matrix, TensorCpu.F32Matrix, Option(NativeF32Arr)), String) do
+    let (batch, inputs) = TensorCpu.shape(x)
+    let (outputs, weight_inputs) = TensorCpu.shape(weight)
+    if inputs != weight_inputs || TensorCpu.shape(upstream) != (batch, outputs) do
+      Err("Linear gradient shapes must match the input batch and weight features")
+    else
+      let? dx = TensorCpu.matmul(upstream, weight)
+      let? dw = TensorCpu.matmul_transposed_lhs(upstream, x)
+      let db = if has_bias do Some(sum_rows(upstream)) else None end
+      Ok((dx, dw, db))
+    end
+  end
+
+  pfn cross_entropy_row(data: NativeF32Arr, start: Int, classes: List(Int), target: Int,
+                        batch_size: Float, reversed: List(Float)): (Float, List(Float)) do
+    let (peak_col, peak) = List.fold_left(classes, (0, NativeArray.get_f32(data, start)), fn (best, col) ->
+      let (_, best_value) = best
+      let value = NativeArray.get_f32(data, start + col)
+      if value > best_value do (col, value) else best end)
+    let exponentials = List.map(classes, fn col -> (col, Math.exp(NativeArray.get_f32(data, start + col) -. peak)))
+    let tail = List.fold_left(exponentials, 0.0, fn (sum, entry) ->
+      let (col, value) = entry
+      if col == peak_col do sum else sum +. value end)
+    let total = 1.0 +. tail
+    -- Recover the rounding lost in 1 + tail when the largest logit dominates.
+    let log_total = if total == 1.0 do tail else Math.log(total) *. (tail /. (total -. 1.0)) end
+    let loss = (peak -. NativeArray.get_f32(data, start + target)) +. log_total
+    let gradient = List.fold_left(exponentials, reversed, fn (acc, entry) ->
+      let (col, value) = entry
+      let derivative = if col != target do
+        value /. total
+      else if col == peak_col do
+        0.0 -. tail /. total
+      else
+        value /. total -. 1.0
+      end end
+      Cons(derivative /. batch_size, acc))
+    (loss, gradient)
+  end
+
+  pfn cross_entropy_batch(data: NativeF32Arr, targets: List(Int), rows: {Int | _ > 0 && _ == len(targets)},
+                          cols: {Int | _ > 0})
+      : Result((Float, TensorCpu.F32Matrix), String) do
+    let batch_size = int_to_float(rows)
+    let classes = List.range(0, cols)
+    let (_, loss, reversed) = List.fold_left(targets, (0, 0.0, []), fn (state, target) ->
+      let (offset, sum, acc) = state
+      let (row_loss, gradient) = cross_entropy_row(data, offset, classes, target, batch_size, acc)
+      (offset + cols, sum +. row_loss, gradient))
+    let? gradient = TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(List.reverse(reversed)))
+    Ok((loss /. batch_size, gradient))
+  end
+
+  pfn update_parameters(values: NativeF32Arr, derivatives: NativeF32Arr,
+                        learning_rate: {Float | _ >= 0.0 && _ <= 1.7976931348623157e308}): NativeF32Arr do
+    NativeArray.map2_f32(values, derivatives, fn (value, derivative) ->
+      value -. learning_rate *. derivative)
+  end
+
+  doc """
+  Return mean cross-entropy and its FP32 gradient with respect to the logits.
+  Each row has one zero-based target class and every logit must be finite.
+  Both batch size and class count must be positive.
+  """
+  fn cross_entropy(logits: TensorCpu.F32Matrix, targets: List(Int))
+      : Result((Float, TensorCpu.F32Matrix), String) do
+    let (rows, cols) = TensorCpu.shape(logits)
+    let data = TensorCpu.data_f32(logits)
+    if rows <= 0 || cols <= 0 do
+      Err("Cross-entropy needs a nonempty batch and at least one class")
+    else
+      let target_count = List.length(targets)
+      if target_count != rows do
+        Err("Cross-entropy needs one target per row")
+      else if !List.all(targets, fn target -> target >= 0 && target < cols) do
+        Err("Cross-entropy target is outside the class range")
+      else if !all_finite(data) do
+        Err("Cross-entropy logits must be finite")
+      else
+        cross_entropy_batch(data, targets, target_count, cols)
+      end end end
+    end
+  end
+
+  doc """
+  Return `parameter - learning_rate * gradient` with the same shape as both inputs.
+  The inputs, nonnegative learning rate, and FP32 result must be finite.
+  """
+  fn sgd(parameter: TensorCpu.F32Matrix, gradient: TensorCpu.F32Matrix, learning_rate: Float)
+      : Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(parameter)
+    let values = TensorCpu.data_f32(parameter)
+    let derivatives = TensorCpu.data_f32(gradient)
+    if TensorCpu.shape(gradient) != (rows, cols) do
+      Err("SGD parameter and gradient shapes must match")
+    else if !(learning_rate >= 0.0 && learning_rate <= 1.7976931348623157e308) do
+      Err("SGD learning rate must be finite and nonnegative")
+    else if !all_finite(values) || !all_finite(derivatives) do
+      Err("SGD parameters and gradients must be finite")
+    else
+      let updated = update_parameters(values, derivatives, learning_rate)
+      if all_finite(updated) do
+        TensorCpu.from_f32(rows, cols, updated)
+      else
+        Err("SGD update does not fit in finite FP32 storage")
+      end
+    end end end
+  end
+end

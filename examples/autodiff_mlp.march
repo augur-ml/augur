@@ -1,0 +1,57 @@
+mod AutodiffMlp do
+  needs Ffi
+  needs IO.Console
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Autodiff
+  import TensorCpu
+  import Train
+
+  pfn matrix(rows: Int, cols: Int, values: List(Float)): Result(TensorCpu.F32Matrix, String) do
+    TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(values))
+  end
+
+  pfn encode_parameters(parameters: Map(String, TensorCpu.F32Matrix)): JsonValue do
+    Json.encode_object(List.map(Map.to_list(parameters), fn entry ->
+      let (name, value) = entry
+      let data = NativeArray.to_list_f32(TensorCpu.data_f32(value))
+      (name, Json.encode_array(List.map(data, Json.encode_number)))))
+  end
+
+  pfn run(): Result(JsonValue, String) do
+    let? x = matrix(2, 2, [-1.0, 2.0, 1.0, -1.0])
+    let? w1 = matrix(3, 2, [0.5, -0.25, 0.25, 0.5, 1.0, 0.5])
+    let? b1 = matrix(1, 3, [0.125, -0.25, 0.5])
+    let? w2 = matrix(2, 3, [0.25, -0.5, 0.75, -0.5, 0.25, -0.25])
+    let? b2 = matrix(1, 2, [0.125, -0.125])
+    let parameters = Map.from_list_string([("w1", w1), ("b1", b1), ("w2", w2), ("b2", b2)])
+    let graph = [Autodiff.Constant(x), Autodiff.Parameter("w1"), Autodiff.Parameter("b1"),
+                 Autodiff.Linear(0, 1, Some(2)), Autodiff.Relu(3), Autodiff.Parameter("w2"),
+                 Autodiff.Parameter("b2"), Autodiff.Linear(4, 5, Some(6)), Autodiff.CrossEntropy(7, [0, 1])]
+    let? (loss, gradients) = Autodiff.value_and_grad(graph, parameters)
+    let? updates = Result.collect(List.map(Map.to_list(parameters), fn entry ->
+      let (name, parameter) = entry
+      match Map.get(gradients, name, Map.str_cmp) do
+        None -> Err("missing gradient for " ++ name)
+        Some(gradient) -> Result.map(Train.sgd(parameter, gradient, 0.1), fn next -> (name, next))
+      end))
+    let updated = Map.from_list_string(updates)
+    let? (updated_loss, _) = Autodiff.value_and_grad(graph, updated)
+    Ok(Json.encode_object([
+      ("loss", Json.encode_number(loss)),
+      ("updated_loss", Json.encode_number(updated_loss)),
+      ("gradients", encode_parameters(gradients)),
+      ("parameters", encode_parameters(updated))
+    ]))
+  end
+
+  fn main(): Unit do
+    match run() do
+      Ok(metrics) -> Authority.must(println(Json.to_string(metrics)))
+      Err(message) ->
+        println(message)
+        Authority.must(System.exit(1))
+    end
+  end
+end

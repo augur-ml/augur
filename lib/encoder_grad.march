@@ -1,0 +1,96 @@
+mod EncoderGrad do
+  cap verified
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import TensorCpu
+
+  ptype NativeGradients = NativeGradients(NativeF32Arr, NativeF32Arr, NativeF32Arr)
+
+  extern "march_ml" : Cap(Ffi) do
+    fn gelu_native(x: NativeF32Arr, upstream: Option(NativeF32Arr)): Result(NativeF32Arr, String)
+      = "march_ml_gelu_with_gradient"
+    fn layer_norm_backward_native(x: NativeF32Arr, scale: NativeF32Arr,
+                                  upstream: NativeF32Arr): Result(NativeGradients, String)
+      = "march_ml_encoder_layer_norm_backward"
+    blocking fn attention_backward_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                                          hidden: Int, heads: Int,
+                                          upstream: NativeF32Arr): Result(NativeGradients, String)
+      = "march_ml_encoder_attention_backward"
+  end
+
+  doc """Apply exact GELU (`x * Phi(x)`) elementwise to a finite FP32 matrix."""
+  fn gelu_forward(x: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    let? y = gelu_native(TensorCpu.data_f32(x), None)
+    TensorCpu.from_f32(rows, cols, y)
+  end
+
+  doc """Multiply the upstream gradient by the derivative of exact GELU at each input."""
+  fn gelu_backward(x: TensorCpu.F32Matrix, upstream: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    if TensorCpu.shape(upstream) == (rows, cols) do
+      let? dx = gelu_native(TensorCpu.data_f32(x), Some(TensorCpu.data_f32(upstream)))
+      TensorCpu.from_f32(rows, cols, dx)
+    else
+      Err("GELU input and upstream gradient shapes must match")
+    end
+  end
+
+  doc """
+  Differentiate BERT LayerNorm with epsilon 1e-12. The input has the same
+  shape as the upstream gradient, and each has one column per scale value.
+  Scale and bias gradients each have a single row.
+  """
+  fn layer_norm_backward(x: TensorCpu.F32Matrix, scale: TensorCpu.F32Matrix, upstream: TensorCpu.F32Matrix)
+      : Result((TensorCpu.F32Matrix, TensorCpu.F32Matrix, TensorCpu.F32Matrix), String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    if cols > 0 && TensorCpu.shape(scale) == (1, cols) && TensorCpu.shape(upstream) == (rows, cols) do
+      let? gradients = layer_norm_backward_native(TensorCpu.data_f32(x), TensorCpu.data_f32(scale),
+                                                  TensorCpu.data_f32(upstream))
+      match gradients do
+        NativeGradients(dx_data, dscale_data, dbias_data) ->
+          let? dx = TensorCpu.from_f32(rows, cols, dx_data)
+          let? dscale = TensorCpu.from_f32(1, cols, dscale_data)
+          let? dbias = TensorCpu.from_f32(1, cols, dbias_data)
+          Ok((dx, dscale, dbias))
+      end
+    else
+      Err("LayerNorm requires matching input and upstream shapes and a nonempty scale row")
+    end
+  end
+
+  pfn attention_backward_checked(q: TensorCpu.F32Matrix, k: TensorCpu.F32Matrix, v: TensorCpu.F32Matrix,
+                                 rows: {Int | _ > 0 && _ <= 512},
+                                 hidden: {Int | _ > 0 && _ <= 2147483647}, heads: {Int | _ > 0 && hidden % _ == 0},
+                                 upstream: TensorCpu.F32Matrix)
+      : Result((TensorCpu.F32Matrix, TensorCpu.F32Matrix, TensorCpu.F32Matrix), String) do
+    let? gradients = attention_backward_native(TensorCpu.data_f32(q), TensorCpu.data_f32(k), TensorCpu.data_f32(v),
+                                               hidden, heads, TensorCpu.data_f32(upstream))
+    match gradients do
+      NativeGradients(dq_data, dk_data, dv_data) ->
+        let? dq = TensorCpu.from_f32(rows, hidden, dq_data)
+        let? dk = TensorCpu.from_f32(rows, hidden, dk_data)
+        let? dv = TensorCpu.from_f32(rows, hidden, dv_data)
+        Ok((dq, dk, dv))
+    end
+  end
+
+  doc """
+  Return gradients for queries, keys, and values in full bidirectional
+  attention. Inputs share a token-major shape with 1 to 512 rows. The
+  hidden width must be positive and divisible by the number of heads.
+  """
+  fn attention_backward(q: TensorCpu.F32Matrix, k: TensorCpu.F32Matrix, v: TensorCpu.F32Matrix,
+                        heads: Int, upstream: TensorCpu.F32Matrix)
+      : Result((TensorCpu.F32Matrix, TensorCpu.F32Matrix, TensorCpu.F32Matrix), String) do
+    let (rows, hidden) = TensorCpu.shape(q)
+    if rows > 0 && rows <= 512 && hidden > 0 && hidden <= 2147483647 && heads > 0 && hidden % heads == 0 &&
+       TensorCpu.shape(k) == (rows, hidden) && TensorCpu.shape(v) == (rows, hidden) &&
+       TensorCpu.shape(upstream) == (rows, hidden) do
+      attention_backward_checked(q, k, v, rows, hidden, heads, upstream)
+    else
+      Err("Invalid bidirectional attention gradient shapes or head count")
+    end
+  end
+end

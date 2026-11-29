@@ -1,0 +1,155 @@
+name: Model verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      march_ref:
+        description: March ref with Forge native dependencies and the Linux ARM64 mimalloc fix
+        required: true
+        type: string
+      blas_repository:
+        description: GitHub repository (owner/name) for the blas sibling package
+        required: true
+        type: string
+      blas_ref:
+        description: Git ref for blas
+        required: true
+        type: string
+      tensor_cpu_repository:
+        description: GitHub repository (owner/name) for the tensor_cpu sibling package
+        required: true
+        type: string
+      tensor_cpu_ref:
+        description: Git ref for tensor_cpu
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            llama_platform: macos-arm64
+            llama_sha256: 03aa73acc9a02a42df76e3a036d0d6dfe1133825c24c3a60f0568820c71d9c7e
+          - os: ubuntu-24.04-arm
+            llama_platform: ubuntu-arm64
+            llama_sha256: 13e2fe162d17bb3507a3fd9ad997c10110134266b9b6ed8032505747c5c69695
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the March toolchain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: march-language/march
+          ref: ${{ inputs.march_ref }}
+          persist-credentials: false
+
+      - name: Set up the March build
+        uses: ./.github/actions/opam-deps
+        with:
+          ocaml-compiler: "5.5.1"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libopenblas-dev libssl-dev libbrotli-dev libzstd-dev llvm-dev z3 libgomp1
+          # The compiler needs libblake3, which Ubuntu 24.04 does not package.
+          # Build the portable C sources vendored at the selected March ref.
+          cd runtime/third_party/blake3
+          clang -O2 -shared -fPIC -DBLAKE3_USE_NEON=0 \
+            blake3.c blake3_dispatch.c blake3_portable.c -o "$RUNNER_TEMP/libblake3.so"
+          sudo install -m 644 "$RUNNER_TEMP/libblake3.so" /usr/local/lib/libblake3.so
+          sudo install -m 644 blake3.h /usr/local/include/blake3.h
+          sudo ldconfig
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install blake3 brotli zstd llvm z3
+
+      - name: Build March and Forge
+        run: |
+          opam exec -- dune build --root . bin/main.exe forge/bin/main.exe
+          toolchain_dir="$RUNNER_TEMP/march-tools"
+          mkdir -p "$toolchain_dir" "$RUNNER_TEMP/march-home"
+          ln -s "$GITHUB_WORKSPACE/_build/default/bin/main.exe" "$toolchain_dir/march"
+          ln -s "$GITHUB_WORKSPACE/_build/default/forge/bin/main.exe" "$toolchain_dir/forge"
+          printf '%s\n' "$toolchain_dir" >> "$GITHUB_PATH"
+          {
+            printf 'MARCH_HOME=%s\n' "$RUNNER_TEMP/march-home"
+            printf 'MARCH_RUNTIME_DIR=%s\n' "$GITHUB_WORKSPACE/runtime"
+            printf 'MARCH_STDLIB=%s\n' "$GITHUB_WORKSPACE/stdlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out March ML
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: packages/march_ml
+          persist-credentials: false
+
+      - name: Check out the BLAS sibling package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.blas_repository }}
+          ref: ${{ inputs.blas_ref }}
+          path: packages/blas
+          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Check out the tensor CPU sibling package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.tensor_cpu_repository }}
+          ref: ${{ inputs.tensor_cpu_ref }}
+          path: packages/tensor_cpu
+          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.9"
+          require-checksums: true
+          enable-cache: false
+
+      - name: Set up Python 3.11
+        run: |
+          uv python install --no-bin 3.11
+          python_bin=$(uv python find --managed-python 3.11)
+          printf '%s\n' "${python_bin%/*}" >> "$GITHUB_PATH"
+
+      - name: Check Cargo availability
+        run: cargo --version
+
+      - name: Install the pinned llama.cpp reference
+        env:
+          LLAMA_RELEASE: b12734
+          LLAMA_PLATFORM: ${{ matrix.llama_platform }}
+          LLAMA_SHA256: ${{ matrix.llama_sha256 }}
+        run: |
+          archive="llama-${LLAMA_RELEASE}-bin-${LLAMA_PLATFORM}.tar.gz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_RELEASE}/${archive}" \
+            --output "$archive"
+          printf '%s  %s\n' "$LLAMA_SHA256" "$archive" | shasum -a 256 -c -
+          tar -xzf "$archive"
+          server="$RUNNER_TEMP/llama-${LLAMA_RELEASE}/llama-server"
+          "$server" --version
+          printf 'LLAMA_SERVER=%s\n' "$server" >> "$GITHUB_ENV"
+
+      - name: Verify real checkpoints against CPU references
+        working-directory: packages/march_ml
+        env:
+          OPENBLAS_NUM_THREADS: "2"
+          VECLIB_MAXIMUM_THREADS: "2"
+        run: python3 scripts/verify_models.py --models-dir "$RUNNER_TEMP/march-ml-models" --llama-server "$LLAMA_SERVER"

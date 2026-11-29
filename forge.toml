@@ -1,0 +1,22 @@
+[package]
+name = "march_ml"
+version = "0.1.0"
+type = "lib"
+entrypoint = "lib/minilm.march"
+description = "CPU inference for Hugging Face models in March"
+
+[deps]
+tensor_cpu = { path = "../tensor_cpu", grant = ["IO.Foreign"] }
+
+[[ffi]]
+dependencies = ["blas"]
+sources = ["native/safe_tensors.c", "native/checkpoint.c", "native/bert_encoder.c", "native/encoder_grad.c", "native/decoder_cpu.c", "native/gguf.c"]
+
+[[ffi.rust]]
+crate = "native/tokenizer"
+lib = "march_ml_tokenizer"
+
+[archive.task.hf]
+command = "march_ml.hf"
+module = "forge/cmd_hf.march"
+doc = "Fetch pinned Hugging Face checkpoints and run local inference"

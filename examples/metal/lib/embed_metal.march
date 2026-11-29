@@ -1,0 +1,52 @@
+mod EmbedMetal do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+
+  import MiniLm
+  import TensorMetal
+
+  fn project(input : NativeF32Arr, tokens : Int, weights : List(TensorMetal.Matrix))
+      : Result(List(NativeF32Arr), String) do
+    match weights do
+      Nil -> Ok([])
+      Cons(first, _) ->
+        let (_, width) = TensorMetal.shape(first)
+        let? x = TensorMetal.upload_f32(input, tokens, width)
+        let? products = TensorMetal.matmul_many_transposed_rhs(x, weights)
+        Result.collect(List.map(products, TensorMetal.download_f32))
+    end
+  end
+
+  pfn embed(directory : String, text : String) : Result(String, String) do
+    if TensorMetal.available() do
+      let? model = MiniLm.load_prepared(directory, TensorMetal.upload_f32)
+      let? ids = MiniLm.prepared_token_ids(model, text)
+      let? embedding = MiniLm.embed_prepared_tokens(model, ids, project)
+      Ok(Json.to_string(Json.encode_object([
+        ("token_ids", Json.encode_array(List.map(ids, Json.encode_int))),
+        ("embedding", Json.encode_array(List.map(NativeArray.to_list_f32(embedding), Json.encode_number)))
+      ])))
+    else
+      Err("Metal Performance Shaders is unavailable")
+    end
+  end
+
+  fn main() : Unit needs IO.Console, IO.FileRead, IO.Foreign, IO.Process do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons(directory, Cons(text, Nil))) ->
+        match embed(directory, text) do
+          Ok(json) -> Authority.must(println(json))
+          Err(error) ->
+            println(error)
+            Authority.must(System.exit(1))
+        end
+      _ ->
+        println("Usage: embed_metal MODEL_DIR TEXT")
+        Authority.must(System.exit(2))
+    end
+  end
+end

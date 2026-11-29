@@ -1,0 +1,109 @@
+mod GgufTest do
+
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+
+  import Gguf
+
+  pfn require_ok(result : Result(a, String)) : a do
+    match result do
+    Ok(value) -> value
+    Err(message) -> panic(message)
+    end
+  end
+
+  pfn require_error(result : Result(a, String), fragment : String) : Unit do
+    match result do
+    Ok(_) -> panic("expected GGUF error containing " ++ fragment)
+    Err(message) -> Test.assert_true(String.contains(message, fragment), message)
+    end
+  end
+
+  pfn example() : Gguf.Archive do
+    require_ok(Gguf.load("test/fixtures/gguf/formats.gguf"))
+  end
+
+  pfn invalid(fixture : String, fragment : String) : Unit do
+    require_error(Gguf.load("test/fixtures/gguf/" ++ fixture ++ ".gguf"), fragment)
+  end
+
+  test "GGUF aligns the data section and reverses dimensions for row-major shapes" do
+    let archive = example()
+    assert Gguf.contains(archive, "float")
+    assert Gguf.contains(archive, "unsupported")
+    assert !Gguf.contains(archive, "missing")
+    let tensor = require_ok(Gguf.to_f32(archive, "float", [2, 3]))
+    assert NativeArray.to_list_f32(tensor) == [-1.0, 2.0, 3.5, 4.0, 5.0, 6.0]
+    require_error(Gguf.to_f32(archive, "float", [3, 2]), "shape")
+    require_error(Gguf.to_f32(archive, "missing", []), "missing tensor")
+    require_error(Gguf.to_f32(archive, "unsupported", [256]), "Q4_K")
+  end
+
+  test "GGUF exactly widens F16 and BF16 values" do
+    let archive = example()
+    let half = require_ok(Gguf.to_f32(archive, "half", [3]))
+    let brain = require_ok(Gguf.to_f32(archive, "brain", [2]))
+    assert NativeArray.get_f32(half, 0) == -3.5
+    assert NativeArray.get_f32(half, 1) == 0.000000059604644775390625
+    assert NativeArray.get_f32(half, 2) == float_infinity()
+    assert NativeArray.get_f32(brain, 0) == -3.5
+    assert NativeArray.get_f32(brain, 1) == 0.00000000000000000000000000000000000000009183549615799121
+  end
+
+  test "GGUF dequantizes Q4_0 low and high nibbles in separate halves" do
+    let values = require_ok(Gguf.to_f32(example(), "four", [2, 32]))
+    assert NativeArray.length_f32(values) == 64
+    assert NativeArray.get_f32(values, 0) == -4.0
+    assert NativeArray.get_f32(values, 15) == 3.5
+    assert NativeArray.get_f32(values, 16) == 3.5
+    assert NativeArray.get_f32(values, 31) == -4.0
+    assert NativeArray.get_f32(values, 32) == 16.0
+    assert NativeArray.get_f32(values, 48) == -14.0
+  end
+
+  test "GGUF dequantizes Q8_0 values with signed bytes" do
+    let values = require_ok(Gguf.to_f32(example(), "eight", [32]))
+    assert NativeArray.length_f32(values) == 32
+    assert NativeArray.get_f32(values, 0) == -32.0
+    assert NativeArray.get_f32(values, 1) == -0.75
+    assert NativeArray.get_f32(values, 2) == 31.75
+    assert NativeArray.get_f32(values, 3) == 0.0
+  end
+
+  test "packed weights support projection, gather, and last-row argmax" do
+    let archive = example()
+    let weights = match require_ok(Gguf.packed_matrix(archive, "four", 2, 32)) do
+      Some(matrix) -> matrix
+      None -> panic("expected a packed Q4_0 matrix")
+    end
+    let first = Cons(1.0, List.repeat(0.0, 31))
+    let second = List.append(List.repeat(0.0, 16), Cons(1.0, List.repeat(0.0, 15)))
+    let input = NativeArray.from_list_f32(List.append(first, second))
+    let values = require_ok(Gguf.matmul_transposed_rhs(input, 2, weights))
+    assert NativeArray.to_list_f32(values) == [-4.0, 16.0, 3.5, -14.0]
+    assert Gguf.argmax_last(input, weights) == Ok(0)
+    let gathered = require_ok(Gguf.gather(weights, [1, 0, 1]))
+    assert NativeArray.length_f32(gathered) == 96
+    assert NativeArray.get_f32(gathered, 0) == 16.0
+    assert NativeArray.get_f32(gathered, 32) == -4.0
+    assert NativeArray.get_f32(gathered, 64) == 16.0
+    assert Result.is_err(Gguf.gather(weights, [2]))
+    assert Result.is_err(Gguf.matmul_transposed_rhs(input, 1, weights))
+    assert Result.is_err(Gguf.packed_matrix(archive, "four", 32, 2))
+  end
+
+  test "GGUF rejects invalid layout, duplicate names, and truncated payloads" do
+    invalid("old_version", "version")
+    invalid("overlap", "overlap")
+    invalid("unaligned", "alignment")
+    invalid("bad_row", "block")
+    invalid("dimension_overflow", "overflow")
+    invalid("duplicate_tensor", "duplicate tensor")
+    invalid("duplicate_metadata", "duplicate metadata")
+    invalid("truncated_payload", "range")
+    invalid("bad_metadata", "metadata")
+  end
+
+end

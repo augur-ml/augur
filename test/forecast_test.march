@@ -1,0 +1,96 @@
+mod ForecastTest do
+  import Forecast
+
+  pfn unwrap(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn near(actual: Float, expected: Float): Bool do
+    Math.abs(actual -. expected) < 0.000001
+  end
+
+  pfn trend(day: Int): Float do
+    let delta = int_to_float(day)
+    20.0 +. 0.03 *. delta +. 0.16 *. Math.max_float(delta -. 320.0, 0.0)
+  end
+
+  pfn week(day: Int): Float do
+    3.0 *. Math.sin(2.0 *. Math.pi() *. int_to_float(day) /. 7.0)
+  end
+
+  pfn year(day: Int): Float do
+    5.0 *. Math.cos(2.0 *. Math.pi() *. int_to_float(day) /. 365.25)
+  end
+
+  pfn event(day: Int): Float do
+    if List.member([100, 400, 650, 805], day) do 9.0 else 0.0 end
+  end
+
+  pfn line_only(): Forecast.Options do
+    { changepoints: [], weekly_order: 0, yearly_order: 0, ridge: 0.0, events: [] }
+  end
+
+  test "recovers an additive forecast from unsorted observations with missing days" do
+    let days = List.filter(List.range(0, 800), fn day -> day % 9 != 0)
+    let observations = List.map(List.reverse(days), fn day ->
+      { day: day, value: trend(day) +. week(day) +. year(day) +. event(day) })
+    let options = { changepoints: [320], weekly_order: 1, yearly_order: 1, ridge: 0.0,
+                    events: [{ name: "release day", days: [100, 400, 650, 805] }] }
+    let model = unwrap(Forecast.fit(observations, options))
+    let output = unwrap(Forecast.predict(model, [811, 805, 811]))
+    assert List.map(output, fn item -> item.day) == [811, 805, 811]
+    assert List.all(output, fn item ->
+      near(item.trend, trend(item.day)) && near(item.weekly, week(item.day)) &&
+      near(item.yearly, year(item.day)) && near(item.events, event(item.day)) &&
+      near(item.value, item.trend +. item.weekly +. item.yearly +. item.events))
+  end
+
+  test "forecasts zero and negative lines and accepts an empty prediction request" do
+    let flat = unwrap(Forecast.fit([{day: 8, value: 0.0}, {day: 12, value: 0.0}], line_only()))
+    assert List.is_empty(unwrap(Forecast.predict(flat, [])))
+    let line = unwrap(Forecast.fit([{day: 8, value: -3.0}, {day: 12, value: -7.0}], line_only()))
+    match unwrap(Forecast.predict(line, [15])) do
+      [point] ->
+        assert near(point.value, -10.0)
+        assert point.weekly == 0.0 && point.yearly == 0.0 && point.events == 0.0
+      _ -> assert false
+    end
+  end
+
+  test "rejects duplicated days, invalid dates and nonfinite values" do
+    assert Result.is_err(Forecast.fit([{day: 0, value: 1.0}], line_only()))
+    assert Result.is_err(Forecast.fit([{day: 0, value: 1.0}, {day: 0, value: 2.0}], line_only()))
+    assert Result.is_err(Forecast.fit([{day: 0, value: 1.0}, {day: 1, value: float_nan()}], line_only()))
+    assert Result.is_err(Forecast.fit([{day: -719163, value: 1.0}, {day: 1, value: 2.0}], line_only()))
+    let model = unwrap(Forecast.fit([{day: 0, value: 1.0}, {day: 1, value: 2.0}], line_only()))
+    assert Result.is_err(Forecast.predict(model, [2932897]))
+  end
+
+  test "validates options and checks the rank of an unregularized fit" do
+    let rows = [{day: 0, value: 1.0}, {day: 4, value: 2.0}]
+    let options = line_only()
+    assert Result.is_err(Forecast.fit(rows, { options with ridge: -1.0 }))
+    assert Result.is_err(Forecast.fit(rows, { options with weekly_order: 4 }))
+    assert Result.is_err(Forecast.fit(rows, { options with changepoints: [0] }))
+    assert Result.is_err(Forecast.fit(rows, { options with changepoints: [2, 2] }))
+    assert Result.is_err(Forecast.fit(rows, { options with events: [{name: "future only", days: [6]}] }))
+    assert Result.is_err(Forecast.fit(rows, { options with weekly_order: 1 }))
+    let regularized = unwrap(Forecast.fit(rows, Forecast.default_options()))
+    assert Result.is_ok(Forecast.predict(regularized, [8]))
+  end
+
+  test "rejects aliased weekly features and event features that duplicate the intercept" do
+    let weekdays = List.concat(List.map(List.range(0, 250), fn row -> [7 * row, 7 * row + 2]))
+    let sparse = List.map(weekdays, fn day -> { day: day, value: Math.sin(int_to_float(day)) })
+    let options = line_only()
+    assert Result.is_err(Forecast.fit(sparse, { options with weekly_order: 1 }))
+
+    let days = List.range(0, 5000)
+    let observations = List.map(days, fn day -> { day: day, value: Math.sin(int_to_float(day)) })
+    let events = [{ name: "every observed day", days: days }]
+    assert Result.is_err(Forecast.fit(observations, { options with events: events }))
+  end
+end

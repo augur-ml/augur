@@ -1,0 +1,275 @@
+mod SafeTensors do
+
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+
+  ptype TensorInfo = TensorInfo(String, List(Int), Int, Int)
+
+  opaque type Archive = Archive(String, Int, Map(String, TensorInfo), Map(String, String))
+
+  extern "safe_tensors" : Cap(Ffi) do
+    blocking fn safetensors_header_native(contents : String) : Result(String, String) = "march_ml_safetensors_header"
+    blocking fn safetensors_f32_native(contents : String, offset : Int, size : Int) : Result(NativeF32Arr, String) = "march_ml_safetensors_f32"
+    blocking fn safetensors_widen_native(contents : String, offset : Int, size : Int, bf16 : Bool) : Result(NativeF32Arr, String) = "march_ml_safetensors_widen"
+  end
+
+  -- The tokenizer checks JSON syntax. Keep the number lexemes so a fractional
+  -- or overflowing value cannot be rounded into a valid dimension or offset.
+  pfn parse_dimensions(events : List(JsonStream.Event), dims : List(Int)) : Result((List(Int), List(JsonStream.Event)), String) do
+    match events do
+    Cons(EvArrEnd, rest) -> Ok((List.reverse(dims), rest))
+    Cons(EvNumRaw(raw), rest) -> do
+      match string_to_int(raw) do
+      Some(n) when string_byte_at(raw, 0) != 45 -> parse_dimensions(rest, Cons(n, dims))
+      _ -> Err("shape and offsets require nonnegative Int values")
+      end
+    end
+    _ -> Err("expected an array of nonnegative integers")
+    end
+  end
+
+  pfn parse_descriptor(events : List(JsonStream.Event), dtype : Option(String), shape : Option(List(Int)), offsets : Option((Int, Int))) : Result((TensorInfo, List(JsonStream.Event)), String) do
+    match events do
+    Cons(EvObjEnd, rest) -> do
+      match (dtype, shape, offsets) do
+      (Some(kind), Some(dims), Some((start, stop))) -> Ok((TensorInfo(kind, dims, start, stop), rest))
+      _ -> Err("tensor descriptor requires dtype, shape, and data_offsets")
+      end
+    end
+    Cons(EvKey("dtype"), Cons(EvStr(kind), rest)) when Option.is_none(dtype) -> parse_descriptor(rest, Some(kind), shape, offsets)
+    Cons(EvKey("shape"), Cons(EvArrStart, array)) when Option.is_none(shape) -> do
+      let? (dims, rest) = parse_dimensions(array, [])
+      parse_descriptor(rest, dtype, Some(dims), offsets)
+    end
+    Cons(EvKey("data_offsets"), Cons(EvArrStart, array)) when Option.is_none(offsets) -> do
+      let? (range, rest) = parse_dimensions(array, [])
+      match range do
+      Cons(start, Cons(stop, Nil)) -> parse_descriptor(rest, dtype, shape, Some((start, stop)))
+      _ -> Err("data_offsets requires two byte offsets")
+      end
+    end
+    _ -> Err("invalid or repeated tensor descriptor field")
+    end
+  end
+
+  pfn parse_metadata(events : List(JsonStream.Event), entries : Map(String, String))
+      : Result((List(JsonStream.Event), Map(String, String)), String) do
+    match events do
+    Cons(EvObjEnd, rest) -> Ok((rest, entries))
+    Cons(EvKey(name), Cons(EvStr(value), rest)) -> do
+      if Map.contains_key(entries, name, Map.str_cmp) do
+        Err("repeated __metadata__ key " ++ name)
+      else
+        parse_metadata(rest, Map.insert(entries, name, value, Map.str_cmp))
+      end
+    end
+    _ -> Err("__metadata__ requires a string-to-string object")
+    end
+  end
+
+  -- A block is a whole number of bytes. Sub-byte formats require full blocks.
+  pfn element_block(dtype : String) : Result((Int, Int), String) do
+    match dtype do
+    "F4" -> Ok((2, 1))
+    "F6_E2M3" | "F6_E3M2" -> Ok((4, 3))
+    "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E8M0" -> Ok((1, 1))
+    "F8_E4M3FNUZ" | "F8_E5M2FNUZ" -> Ok((1, 1))
+    "I16" | "U16" | "F16" | "BF16" -> Ok((1, 2))
+    "I32" | "U32" | "F32" -> Ok((1, 4))
+    "I64" | "U64" | "F64" | "C64" -> Ok((1, 8))
+    _ -> Err("unknown tensor dtype " ++ dtype)
+    end
+  end
+
+  -- Bound nonzero dimensions even when a zero dimension makes the tensor
+  -- empty. Consumers may still derive strides from those dimensions.
+  pfn count_nonzero_dimensions(dims : List(Int), count : Int) : Result(Int, String) do
+    match dims do
+    Nil -> Ok(count)
+    Cons(0, rest) -> count_nonzero_dimensions(rest, count)
+    Cons(dim, rest) -> do
+      if count > 4611686018427387903 / dim do
+        Err("tensor shape exceeds the supported element count")
+      else
+        count_nonzero_dimensions(rest, count * dim)
+      end
+    end
+    end
+  end
+
+  pfn check_tensor(info : TensorInfo, payload_size : Int) : Result(Unit, String) do
+    match info do
+    TensorInfo(dtype, shape, start, stop) -> do
+      if start > stop || stop > payload_size do
+        Err("tensor data offsets are outside the archive")
+      else
+        let? (elems_per_block, bytes_per_block) = element_block(dtype)
+        let? nonzero_product = count_nonzero_dimensions(shape, 1)
+        let elements = if List.member(shape, 0) do 0 else nonzero_product end
+        let size = stop - start
+        let block_aligned = elements % elems_per_block == 0 && size % bytes_per_block == 0
+        if block_aligned && elements / elems_per_block == size / bytes_per_block do
+          Ok(())
+        else
+          Err("tensor byte length does not match its dtype and shape")
+        end
+      end
+    end
+    end
+  end
+
+  pfn parse_entry(name : String, object : List(JsonStream.Event), tensors : Map(String, TensorInfo),
+                  metadata : Option(Map(String, String)), payload_size : Int)
+      : Result((List(JsonStream.Event), Map(String, TensorInfo), Option(Map(String, String))), String) do
+    if name == "__metadata__" do
+      match metadata do
+      Some(_) -> Err("invalid or repeated __metadata__ object")
+      None ->
+        let? (rest, entries) = parse_metadata(object, Map.empty())
+        Ok((rest, tensors, Some(entries)))
+      end
+    else
+      if Map.contains_key(tensors, name, Map.str_cmp) do
+        Err("repeated tensor name " ++ name)
+      else
+        let? (info, rest) =
+          Result.map_err(parse_descriptor(object, None, None, None), fn err -> name ++ ": " ++ err)
+        let? _ =
+          Result.map_err(check_tensor(info, payload_size), fn err -> name ++ ": " ++ err)
+        Ok((rest, Map.insert(tensors, name, info, Map.str_cmp), metadata))
+      end
+    end
+  end
+
+  -- Keep the per-entry checks out of the tail loop so large headers also
+  -- fit on the native scheduler stack in unoptimized builds.
+  pfn parse_entries(events : List(JsonStream.Event), tensors : Map(String, TensorInfo),
+                    metadata : Option(Map(String, String)), payload_size : Int)
+      : Result((Map(String, TensorInfo), Map(String, String)), String) do
+    match events do
+    Cons(EvObjEnd, Nil) ->
+      match metadata do
+      Some(entries) -> Ok((tensors, entries))
+      None -> Ok((tensors, Map.empty()))
+      end
+    Cons(EvKey(name), Cons(EvObjStart, object)) -> do
+      match parse_entry(name, object, tensors, metadata, payload_size) do
+      Ok((rest, next_tensors, entries)) -> parse_entries(rest, next_tensors, entries, payload_size)
+      Err(message) -> Err(message)
+      end
+    end
+    Cons(EvKey("__metadata__"), _) -> Err("invalid or repeated __metadata__ object")
+    _ -> Err("expected a tensor descriptor object")
+    end
+  end
+
+  pfn range_before(a : TensorInfo, b : TensorInfo) : Bool do
+    match (a, b) do
+    (TensorInfo(_, _, start_a, stop_a), TensorInfo(_, _, start_b, stop_b)) -> start_a < start_b || start_a == start_b && stop_a <= stop_b
+    end
+  end
+
+  pfn check_ranges(ranges : List(TensorInfo), cursor : Int, payload_size : Int) : Result(Unit, String) do
+    match ranges do
+    Nil -> do
+      if cursor == payload_size do
+        Ok(())
+      else
+        Err("unindexed bytes at the end of the tensor data")
+      end
+    end
+    Cons(TensorInfo(_, _, start, stop), rest) -> do
+      if start == cursor do
+        check_ranges(rest, stop, payload_size)
+      else
+        Err("tensor data ranges overlap or leave a gap")
+      end
+    end
+    end
+  end
+
+  pfn parse_header(header : String, payload_size : Int) : Result((Map(String, TensorInfo), Map(String, String)), String) do
+    let state = JsonStream.with_raw_numbers(JsonStream.start())
+    let? (events, rest) = Result.map_err(JsonStream.feed(state, header), JsonStream.err_to_string)
+    let? _ = Result.map_err(JsonStream.finish(rest), JsonStream.err_to_string)
+    match events do
+    Cons(EvObjStart, body) -> parse_entries(body, Map.empty(), None, payload_size)
+    _ -> Err("header must be a JSON object")
+    end
+  end
+
+  pfn parse_archive(contents : String) : Result(Archive, String) do
+    let? header = safetensors_header_native(contents)
+    let payload_start = 8 + String.byte_size(header)
+    let payload_size = String.byte_size(contents) - payload_start
+    let? (tensors, metadata) = parse_header(header, payload_size)
+    let? _ =
+      check_ranges(List.sort_by(Map.values(tensors), range_before), 0, payload_size)
+    Ok(Archive(contents, payload_start, tensors, metadata))
+  end
+
+  doc """Read and validate a SafeTensors file. The archive retains the original bytes for tensor reads."""
+  fn load(path : String) : Result(Archive, String) do
+    match File.read(path) do
+    Err(denied) -> Err(Authority.describe(denied))
+    Ok(Err(_)) -> Err("could not read SafeTensors file " ++ path)
+    Ok(Ok(contents)) -> Result.map_err(parse_archive(contents), fn err -> path ++ ": " ++ err)
+    end
+  end
+
+  doc """Return the validated string metadata, or an empty map when the archive has none."""
+  fn metadata(archive : Archive) : Map(String, String) do
+    match archive do
+    Archive(_, _, _, entries) -> entries
+    end
+  end
+
+  doc """Return the tensor names in the archive."""
+  fn tensor_names(archive : Archive) : List(String) do
+    match archive do
+    Archive(_, _, tensors, _) -> Map.keys(tensors)
+    end
+  end
+
+  pfn read_float(archive : Archive, name : String, shape : List(Int), widen : Bool) : Result(NativeF32Arr, String) do
+    match archive do
+    Archive(contents, payload_start, tensors, _) -> do
+      match Map.get(tensors, name, Map.str_cmp) do
+      None -> Err("missing tensor " ++ name)
+      Some(TensorInfo(dtype, stored_shape, start, stop)) -> do
+        let supported = dtype == "F32" || widen && (dtype == "F16" || dtype == "BF16")
+        if !supported do
+          do
+            let expected = if widen do "F32, F16, or BF16" else "F32" end
+            Err(name ++ " has dtype " ++ dtype ++ ", expected " ++ expected)
+          end
+        else
+          if stored_shape != shape do
+            Err(name ++ " does not match the expected shape")
+          else
+            if dtype == "F32" do
+              safetensors_f32_native(contents, payload_start + start, stop - start)
+            else
+              safetensors_widen_native(contents, payload_start + start, stop - start, dtype == "BF16")
+            end
+          end
+        end
+      end
+      end
+    end
+    end
+  end
+
+  doc """Decode a named row-major FP32 tensor after checking its exact shape."""
+  fn f32(archive : Archive, name : String, shape : List(Int)) : Result(NativeF32Arr, String) do
+    read_float(archive, name, shape, false)
+  end
+
+  doc """Decode a named row-major tensor into FP32, widening FP16 and BF16 exactly."""
+  fn to_f32(archive : Archive, name : String, shape : List(Int)) : Result(NativeF32Arr, String) do
+    read_float(archive, name, shape, true)
+  end
+
+end

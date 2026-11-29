@@ -1,0 +1,11 @@
+[package]
+name = "retrieve"
+version = "0.1.0"
+type = "app"
+entrypoint = "lib/main.march"
+
+[deps]
+march_ml = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
+
+[ffi]
+dependencies = ["march_ml", "blas"]

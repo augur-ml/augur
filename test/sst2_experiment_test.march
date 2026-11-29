@@ -1,0 +1,29 @@
+mod Sst2ExperimentTest do
+  needs Ffi
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Sst2Experiment
+  import TensorCpu
+
+  pfn matrix(width: Int): TensorCpu.F32Matrix do
+    match TensorCpu.from_f32(1, width, NativeArray.from_list_f32(List.repeat(0.0, width))) do
+      Ok(values) -> values
+      Err(message) -> panic(message)
+    end
+  end
+
+  test "SST-2 scoring accepts only two-class logits" do
+    assert Result.is_err(Sst2Experiment.score(matrix(3), [0]))
+    assert Result.is_err(Sst2Experiment.score(matrix(1), [0]))
+    assert Result.is_ok(Sst2Experiment.score(matrix(2), [0]))
+  end
+
+  test "SST-2 optimization rejects negative step counts" do
+    match Sst2Experiment.initial_head() do
+      Ok(head) ->
+        assert Result.is_err(Sst2Experiment.optimize(matrix(384), [0], head, 0.5, -1))
+        assert Result.is_ok(Sst2Experiment.optimize(matrix(384), [0], head, 0.5, 0))
+      Err(message) -> panic(message)
+    end
+  end
+end

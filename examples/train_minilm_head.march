@@ -1,0 +1,121 @@
+mod TrainMiniLmHead do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import DistilBert
+  import MiniLm
+  import Sst2Experiment
+  import TensorCpu
+  import Train
+
+  type Options = { distilbert: Option(String), trace_first_step: Bool }
+
+  pfn embed_split(encoder: MiniLm.Model, samples: List(Sst2Experiment.Sample)): Result(TensorCpu.F32Matrix, String) do
+    let? embeddings = Result.collect(List.map(samples, fn sample ->
+      let embedding = Result.map(MiniLm.embed(encoder, sample.sentence), NativeArray.to_list_f32)
+      Result.map_err(embedding, fn problem -> "MiniLM sample " ++ int_to_string(sample.id) ++ ": " ++ problem)))
+    TensorCpu.from_f32(List.length(samples), 384, NativeArray.from_list_f32(List.concat(embeddings)))
+  end
+
+  pfn majority_baseline(training_labels: List(Int), labels: List(Int)): JsonValue do
+    let positives = List.fold_left(training_labels, 0, fn (count, label) -> count + label)
+    let label = if positives * 2 > List.length(training_labels) do 1 else 0 end
+    let baseline = Sst2Experiment.classification_metrics(labels, List.map(labels, fn _ -> label))
+    Json.encode_object(Cons(("label", Json.encode_int(label)), baseline))
+  end
+
+  pfn reference_scores(reference: Option(DistilBert.Model), rows: List(Sst2Experiment.Sample), labels: List(Int)): Result(JsonValue, String) do
+    match reference do
+      None -> Ok(Json.encode_null())
+      Some(model) ->
+        let? outputs = Result.collect(List.map(rows, fn sample ->
+          let? predicted = DistilBert.classify(model, sample.sentence)
+          Ok([predicted.negative_logit, predicted.positive_logit])))
+        let? values = TensorCpu.from_f32(List.length(rows), 2, NativeArray.from_list_f32(List.concat(outputs)))
+        Sst2Experiment.score(values, labels)
+    end
+  end
+
+  pfn matrix_json(matrix: TensorCpu.F32Matrix): JsonValue do
+    Json.encode_array(List.map(NativeArray.to_list_f32(TensorCpu.data_f32(matrix)), Json.encode_number))
+  end
+
+  pfn run(encoder_dir: String, train_path: String, validation_path: String, options: Options): Result(String, String) do
+    let? training = Sst2Experiment.read_split(train_path)
+    let? validation = Sst2Experiment.read_split(validation_path)
+    let? _ = if Sst2Experiment.same_split(training, validation) do Err("training and validation splits must be different") else Ok(()) end
+    let? teacher = match options.distilbert do
+      None -> Ok(None)
+      Some(path) -> Result.map(DistilBert.load(path), fn model -> Some(model))
+    end
+    let? encoder = MiniLm.load(encoder_dir)
+    let? training_features = embed_split(encoder, training)
+    let? validation_features = embed_split(encoder, validation)
+    let training_labels = List.map(training, fn sample -> sample.label)
+    let validation_labels = List.map(validation, fn sample -> sample.label)
+    let steps = 200
+    let rate = 0.5
+    let? initial = Sst2Experiment.initial_head()
+    let? (initial_loss, first) = Sst2Experiment.train_step(training_features, training_labels, initial, rate)
+    let? head = Sst2Experiment.optimize(training_features, training_labels, first, rate, steps - 1)
+    let? training_logits = Sst2Experiment.logits(training_features, head)
+    let? (final_loss, _) = Train.cross_entropy(training_logits, training_labels)
+    let? validation_logits = Sst2Experiment.logits(validation_features, head)
+    let? metrics = Sst2Experiment.score(validation_logits, validation_labels)
+    let? reference = reference_scores(teacher, validation, validation_labels)
+    let fields = [
+      ("settings", Json.encode_object([
+        ("steps", Json.encode_int(steps)),
+        ("learning_rate", Json.encode_number(rate)),
+        ("embedding_width", Json.encode_int(384)),
+        ("training_rows", Json.encode_int(List.length(training))),
+        ("validation_rows", Json.encode_int(List.length(validation)))
+      ])),
+      ("initial_training_loss", Json.encode_number(initial_loss)),
+      ("final_training_loss", Json.encode_number(final_loss)),
+      ("validation", metrics),
+      ("majority_baseline", majority_baseline(training_labels, validation_labels)),
+      ("distilbert", reference)
+    ]
+    let output = if options.trace_first_step do
+      Cons(("first_step", Json.encode_object([
+        ("weight", matrix_json(first.weight)), ("bias", matrix_json(first.bias))
+      ])), fields)
+    else
+      fields
+    end
+    Ok(Json.to_string(Json.encode_object(output)))
+  end
+
+  pfn parse_options(args: List(String), options: Options): Result(Options, String) do
+    match args do
+      Nil -> Ok(options)
+      Cons("--distilbert", Cons(path, rest)) when Option.is_none(options.distilbert) && !String.starts_with(path, "--") ->
+        parse_options(rest, { distilbert: Some(path), trace_first_step: options.trace_first_step })
+      Cons("--trace-first-step", rest) when !options.trace_first_step ->
+        parse_options(rest, { distilbert: options.distilbert, trace_first_step: true })
+      _ -> Err("invalid training example options")
+    end
+  end
+
+  pfn run_args(args: List(String)): Result(String, String) do
+    match args do
+      Cons(_, Cons(encoder, Cons(train_path, Cons(validation_path, rest)))) ->
+        let? options = parse_options(rest, { distilbert: None, trace_first_step: false })
+        run(encoder, train_path, validation_path, options)
+      _ -> Err("Usage: train_minilm_head MINILM_DIR TRAIN_JSONL VALIDATION_JSONL [--distilbert MODEL_DIR] [--trace-first-step]")
+    end
+  end
+
+  fn main(): Unit do
+    match run_args(Authority.must(System.argv())) do
+      Ok(json) -> Authority.must(println(json))
+      Err(problem) ->
+        println(problem)
+        Authority.must(System.exit(1))
+    end
+  end
+end

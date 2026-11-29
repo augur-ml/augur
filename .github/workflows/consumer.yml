@@ -1,0 +1,83 @@
+name: Release consumer
+
+on:
+  workflow_dispatch:
+    inputs:
+      package_tag:
+        description: March ML release tag
+        required: true
+        type: string
+      march_ref:
+        description: March toolchain Git ref with native dependency support
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  consumer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out the March toolchain
+        uses: actions/checkout@v7
+        with:
+          repository: march-language/march
+          ref: ${{ inputs.march_ref }}
+          persist-credentials: false
+
+      - name: Set up the March build
+        uses: ./.github/actions/opam-deps
+        with:
+          ocaml-compiler: "5.5.1"
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libopenblas-dev libssl-dev libbrotli-dev libzstd-dev llvm-dev z3
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install blake3 brotli zstd llvm z3
+
+      - name: Build March and Forge
+        shell: bash
+        run: |
+          opam exec -- dune build --root . bin/main.exe forge/bin/main.exe
+          toolchain_dir="$RUNNER_TEMP/march-tools"
+          mkdir -p "$toolchain_dir" "$RUNNER_TEMP/march-home"
+          ln -s "$GITHUB_WORKSPACE/_build/default/bin/main.exe" "$toolchain_dir/march"
+          ln -s "$GITHUB_WORKSPACE/_build/default/forge/bin/main.exe" "$toolchain_dir/forge"
+          printf '%s\n' "$toolchain_dir" >> "$GITHUB_PATH"
+          {
+            printf 'MARCH_HOME=%s\n' "$RUNNER_TEMP/march-home"
+            printf 'MARCH_RUNTIME_DIR=%s\n' "$GITHUB_WORKSPACE/runtime"
+            printf 'MARCH_STDLIB=%s\n' "$GITHUB_WORKSPACE/stdlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out the consumer test
+        uses: actions/checkout@v7
+        with:
+          path: consumer-tests
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build and run a consumer of the tagged release
+        working-directory: consumer-tests
+        shell: bash
+        env:
+          PACKAGE_REPOSITORY: ${{ github.server_url }}/${{ github.repository }}.git
+          PACKAGE_TAG: ${{ inputs.package_tag }}
+        run: |
+          model_dir="$RUNNER_TEMP/all-MiniLM-L6-v2"
+          scripts/fetch_minilm.sh "$model_dir"
+          python3 scripts/verify_consumer.py "$PACKAGE_REPOSITORY" "$PACKAGE_TAG" "$model_dir"

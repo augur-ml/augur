@@ -1,0 +1,252 @@
+mod Forecast do
+  type Observation = { day: Int, value: Float }
+  type ForecastEvent = { name: String, days: List(Int) }
+  type Options = {
+    changepoints: List(Int),
+    weekly_order: Int,
+    yearly_order: Int,
+    ridge: Float,
+    events: List(ForecastEvent)
+  }
+  type Prediction = { day: Int, value: Float, trend: Float, weekly: Float, yearly: Float, events: Float }
+
+  ptype Cycle = WeekCycle | YearCycle
+  ptype Basis = Intercept | LinearTime | Changepoint(Int) | Harmonic(Cycle, Int, Bool) | EventDates(Set(Int))
+  ptype TimeScale = { origin: Int, span: Float }
+  ptype Components = { trend: Float, weekly: Float, yearly: Float, events: Float }
+  ptype TriangularRow = { diagonal: Float, right: List(Float), target: Float }
+  opaque type Model = FittedForecast(TimeScale, Float, List((Basis, Float)))
+
+  doc """
+  Default to weekly seasonality and mild ridge regularization.
+  Add yearly seasonality, trend changepoints and event dates through Options.
+  """
+  fn default_options(): Options do
+    { changepoints: [], weekly_order: 3, yearly_order: 0, ridge: 0.1, events: [] }
+  end
+
+  pfn finite(number: Float): Bool do
+    !float_is_nan(number) && !float_is_infinite(number)
+  end
+
+  pfn valid_day(day: Int): Bool do
+    day >= -719162 && day <= 2932896
+  end
+
+  doc """Two ordered Gregorian epoch days yield a positive span within the supported calendar."""
+  @[lemma]
+  fn ordered_days_have_positive_span(first: {Int | _ >= -719162 && _ <= 2932896},
+                                     last: {Int | _ > first && _ <= 2932896})
+      : {Unit | last - first > 0 && last - first <= 3652058} do
+    ()
+  end
+
+  pfn day_set(days: List(Int)): Set(Int) do
+    Set.from_list(days, Map.int_cmp)
+  end
+
+  pfn history_bounds(rows: List(Observation), previous: Option(Int), scale: Float): Result((Int, Float), String) do
+    match rows do
+      Nil ->
+        match previous do
+          None -> Err("Forecast needs at least two observations")
+          Some(last) -> Ok((last, if scale == 0.0 do 1.0 else scale end))
+        end
+      Cons(row, rest) ->
+        if !valid_day(row.day) do
+          Err("Observation days must be UTC epoch days in Gregorian years 1 through 9999")
+        else if previous == Some(row.day) do
+          Err("Forecast needs one observation per day, duplicate day " ++ int_to_string(row.day))
+        else if !finite(row.value) do
+          Err("Forecast observation values must be finite")
+        else
+          history_bounds(rest, Some(row.day), Math.max_float(scale, Math.abs(row.value)))
+        end end end
+    end
+  end
+
+  pfn valid_event(entry: ForecastEvent, observed: Set(Int)): Bool do
+    entry.name != "" && List.all(entry.days, valid_day) &&
+      List.any(entry.days, fn day -> Set.contains(observed, day, Map.int_cmp))
+  end
+
+  pfn validate_options(options: Options, first: Int, last: Int, rows: List(Observation)): Result(Unit, String) do
+    if options.weekly_order < 0 || options.weekly_order > 3 ||
+       options.yearly_order < 0 || options.yearly_order > 182 do
+      Err("Weekly Fourier order must be 0 through 3 and yearly order 0 through 182")
+    else if !finite(options.ridge) || options.ridge < 0.0 do
+      Err("Forecast ridge penalty must be finite and nonnegative")
+    else if !List.all(options.changepoints, fn day -> day > first && day < last) ||
+            Set.size(day_set(options.changepoints)) != List.length(options.changepoints) do
+      Err("Changepoints must be distinct days strictly within the observation span")
+    else
+      let observed = day_set(List.map(rows, fn row -> row.day))
+      let names = Set.from_list(List.map(options.events, fn entry -> entry.name), Map.str_cmp)
+      if !List.all(options.events, fn entry -> valid_event(entry, observed)) ||
+         Set.size(names) != List.length(options.events) do
+        Err("Each event needs a unique nonempty name, valid dates, and at least one observed occurrence")
+      else
+        Ok(())
+      end
+    end end end
+  end
+
+  pfn seasonal_bases(cycle: Cycle, order: Int): List(Basis) do
+    List.concat(List.map(List.range(1, order + 1), fn harmonic ->
+      [Harmonic(cycle, harmonic, true), Harmonic(cycle, harmonic, false)]))
+  end
+
+  pfn bases(options: Options): List(Basis) do
+    List.concat([
+      [Intercept, LinearTime],
+      List.map(options.changepoints, fn day -> Changepoint(day)),
+      seasonal_bases(WeekCycle, options.weekly_order),
+      seasonal_bases(YearCycle, options.yearly_order),
+      List.map(options.events, fn entry -> EventDates(day_set(entry.days)))
+    ])
+  end
+
+  pfn seasonal_angle(cycle: Cycle, harmonic: Int, delta: Int): Float do
+    -- Reduce integer ticks before converting to radians. Repeated days in a
+    -- cycle need exactly identical rows, even over a long observation span.
+    let (ticks_per_day, period) = match cycle do
+      WeekCycle -> (1, 7)
+      YearCycle -> (4, 1461)
+    end
+    let phase = ((delta * ticks_per_day * harmonic) % period + period) % period
+    2.0 *. Math.pi() *. int_to_float(phase) /. int_to_float(period)
+  end
+
+  pfn basis_value(feature: Basis, time_scale: TimeScale, day: Int): Float do
+    match feature do
+      Intercept -> 1.0
+      LinearTime -> int_to_float(day - time_scale.origin) /. time_scale.span
+      Changepoint(at) -> Math.max_float(0.0, int_to_float(day - at) /. time_scale.span)
+      Harmonic(cycle, harmonic, sine) ->
+        let angle = seasonal_angle(cycle, harmonic, day - time_scale.origin)
+        if sine do Math.sin(angle) else Math.cos(angle) end
+      EventDates(dates) -> if Set.contains(dates, day, Map.int_cmp) do 1.0 else 0.0 end
+    end
+  end
+
+  pfn design_columns(features: List(Basis), time_scale: TimeScale, observations: List(Observation), ridge: Float)
+      : List(NativeFloatArr) do
+    let indices = if ridge == 0.0 do [] else List.range(0, List.length(features)) end
+    let penalty = Math.sqrt(ridge)
+    List.map(List.enumerate(features), fn pair ->
+      let (index, feature) = pair
+      let observed = List.map(observations, fn row -> basis_value(feature, time_scale, row.day))
+      let regularizer = List.map(indices, fn row ->
+        if index > 0 && row == index do penalty else 0.0 end)
+      NativeArray.from_list_float(List.append(observed, regularizer)))
+  end
+
+  pfn inner_product(left: NativeFloatArr, right: NativeFloatArr): Float do
+    NativeArray.sum_float(NativeArray.map2_float(left, right, fn (a, b) -> a *. b))
+  end
+
+  -- Modified Gram-Schmidt. Keep only the triangular rows and projected target
+  -- for back-substitution, so the discarded observation columns can be freed.
+  pfn triangularize(columns: List(NativeFloatArr), target: NativeFloatArr, tolerance: Float, reversed: List(TriangularRow))
+      : Result(List(TriangularRow), String) do
+    match columns do
+      Nil -> Ok(reversed)
+      Cons(column, rest) ->
+        let norm = Math.sqrt(inner_product(column, column))
+        if !finite(norm) || norm <= tolerance do
+          Err("Forecast design is rank deficient or poorly scaled. Try a larger ridge penalty or fewer features.")
+        else
+          let unit_column = NativeArray.map_float(column, fn value -> value /. norm)
+          let projections = List.map(rest, fn remaining -> inner_product(unit_column, remaining))
+          let orthogonal = List.zip_with(rest, projections, fn (remaining, projection) ->
+            NativeArray.map2_float(remaining, unit_column, fn (value, unit) -> value -. projection *. unit))
+          let row = { diagonal: norm, right: projections, target: inner_product(unit_column, target) }
+          triangularize(orthogonal, target, tolerance, Cons(row, reversed))
+        end
+    end
+  end
+
+  pfn back_substitute(reversed: List(TriangularRow), coefficients: List(Float)): Result(List(Float), String) do
+    match reversed do
+      Nil -> Ok(coefficients)
+      Cons(row, rest) ->
+        let products = List.zip_with(row.right, coefficients, fn (a, b) -> a *. b)
+        let correction = List.fold_left(products, 0.0, fn (sum, value) -> sum +. value)
+        let coefficient = (row.target -. correction) /. row.diagonal
+        if finite(coefficient) do
+          back_substitute(rest, Cons(coefficient, coefficients))
+        else
+          Err("Forecast fit produced a nonfinite coefficient")
+        end
+    end
+  end
+
+  doc """
+  Fit an additive model to at least two finite observations on distinct days.
+  Days are UTC days since 1970-01-01, within Gregorian years 1 through 9999.
+  Observations may be unsorted and may have gaps. The fit minimizes squared
+  residuals plus ridge times squared coefficients, with an unpenalized intercept.
+  """
+  fn fit(observations: List(Observation), options: Options): Result(Model, String) do
+    let ordered = List.sort_by(observations, fn (a, b) -> a.day < b.day)
+    match ordered do
+      Cons(first, Cons(_, _)) ->
+        let? (last, scale) = history_bounds(ordered, None, 0.0)
+        let? _ = validate_options(options, first.day, last, ordered)
+        let time_scale = { origin: first.day, span: int_to_float(last - first.day) }
+        let features = bases(options)
+        let columns = design_columns(features, time_scale, ordered, options.ridge)
+        let values = List.map(ordered, fn row -> row.value /. scale)
+        let regularizer_rows = if options.ridge == 0.0 do [] else List.repeat(0.0, List.length(features)) end
+        let target = NativeArray.from_list_float(List.append(values, regularizer_rows))
+        -- Each observation feature has magnitude at most one. Scale the
+        -- rank threshold by the longest possible observation column norm
+        -- and allow for roundoff across the dot products.
+        let rows = int_to_float(NativeArray.length_float(target))
+        let tolerance = Math.max_float(0.000000000001, 0.000000000000001 *. rows) *. Math.sqrt(rows)
+        let? triangular = triangularize(columns, target, tolerance, [])
+        let? coefficients = back_substitute(triangular, [])
+        Ok(FittedForecast(time_scale, scale, List.zip(features, coefficients)))
+      _ -> Err("Forecast needs at least two observations")
+    end
+  end
+
+  pfn add_term(components: Components, entry: (Basis, Float), time_scale: TimeScale, day: Int): Components do
+    let (feature, coefficient) = entry
+    let contribution = basis_value(feature, time_scale, day) *. coefficient
+    match feature do
+      Harmonic(WeekCycle, _, _) -> { components with weekly: components.weekly +. contribution }
+      Harmonic(YearCycle, _, _) -> { components with yearly: components.yearly +. contribution }
+      EventDates(_) -> { components with events: components.events +. contribution }
+      _ -> { components with trend: components.trend +. contribution }
+    end
+  end
+
+  pfn predict_day(time_scale: TimeScale, scale: Float, coefficients: List((Basis, Float)), day: Int)
+      : Result(Prediction, String) do
+    if !valid_day(day) do
+      Err("Prediction days must be UTC epoch days in Gregorian years 1 through 9999")
+    else
+      let components = List.fold_left(coefficients, { trend: 0.0, weekly: 0.0, yearly: 0.0, events: 0.0 },
+        fn (sums, entry) -> add_term(sums, entry, time_scale, day))
+      let trend = components.trend *. scale
+      let weekly = components.weekly *. scale
+      let yearly = components.yearly *. scale
+      let events = components.events *. scale
+      let value = trend +. weekly +. yearly +. events
+      if List.all([value, trend, weekly, yearly, events], finite) do
+        Ok({ day: day, value: value, trend: trend, weekly: weekly, yearly: yearly, events: events })
+      else
+        Err("Forecast prediction exceeds the finite range on day " ++ int_to_string(day))
+      end
+    end
+  end
+
+  doc """Return additive point forecasts and their components in the requested day order."""
+  fn predict(model: Model, days: List(Int)): Result(List(Prediction), String) do
+    match model do
+      FittedForecast(time_scale, scale, coefficients) ->
+        Result.collect(List.map(days, fn day -> predict_day(time_scale, scale, coefficients, day)))
+    end
+  end
+end

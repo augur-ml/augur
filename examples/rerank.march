@@ -1,0 +1,37 @@
+mod Rerank do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Reranker
+
+  pfn encode_passage(row: Reranker.RankedPassage): JsonValue do
+    Json.encode_object([
+      ("passage", Json.encode_string(row.passage)),
+      ("score", Json.encode_number(row.score))
+    ])
+  end
+
+  pfn rerank(directory: String, query: String, passages: List(String)): Result(String, String) do
+    let? model = Reranker.load(directory)
+    let? ranked = Reranker.rerank(model, query, passages)
+    Ok(Json.to_string(Json.encode_array(List.map(ranked, encode_passage))))
+  end
+
+  fn main(): Unit do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons(directory, Cons(query, Cons(first, rest)))) ->
+        match rerank(directory, query, Cons(first, rest)) do
+          Ok(json) -> Authority.must(println(json))
+          Err(error) ->
+            println(error)
+            Authority.must(System.exit(1))
+        end
+      _ ->
+        println("Usage: rerank MODEL_DIR QUERY PASSAGE [PASSAGE ...]")
+        Authority.must(System.exit(2))
+    end
+  end
+end

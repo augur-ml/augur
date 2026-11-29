@@ -1,0 +1,9 @@
+.march/
+march-phases/
+*.ll
+
+/.models/
+**/.forge/check-cache/
+**/.forge/dep-grants-*
+
+__pycache__/

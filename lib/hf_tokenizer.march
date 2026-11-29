@@ -1,0 +1,84 @@
+mod HfTokenizer do
+
+  needs IO.FileRead
+  needs IO.Foreign
+
+  resource Tokenizer
+
+  -- IDs cross the interpreter FFI as comma-separated strings, with a pipe between lists for pairs.
+  extern "march_ml_tokenizer" : Cap(IO.Foreign) do
+    fn tokenizer_load(data : String, max_tokens : Int) : Result(Tokenizer, String) = "march_ml_tokenizer_load"
+    fn tokenizer_load_bert_vocab(data : String, max_tokens : Int) : Result(Tokenizer, String) = "march_ml_tokenizer_load_bert_vocab"
+    fn tokenizer_load_raw(data : String) : Result(Tokenizer, String) = "march_ml_tokenizer_load_raw"
+    fn tokenizer_encode(tokenizer : Tokenizer, text : String) : Result(String, String) = "march_ml_tokenizer_encode"
+    fn tokenizer_encode_pair(tokenizer : Tokenizer, first : String, second : String) : Result(String, String) = "march_ml_tokenizer_encode_pair"
+    fn tokenizer_encode_raw(tokenizer : Tokenizer, text : String) : Result(String, String) = "march_ml_tokenizer_encode_raw"
+    fn tokenizer_decode(tokenizer : Tokenizer, ids : String) : Result(String, String) = "march_ml_tokenizer_decode"
+  end
+
+  pfn read_tokenizer(path : String) : Result(String, String) do
+    match File.read(path) do
+    Err(denied) -> Err(Authority.describe(denied))
+    Ok(Err(_)) -> Err("could not read tokenizer " ++ path)
+    Ok(Ok(data)) -> Ok(data)
+    end
+  end
+
+  doc """Load a Hugging Face tokenizer.json from a local path."""
+  fn load(path : String) : Result(Tokenizer, String) needs IO.FileRead, IO.Foreign do
+    load_with_limit(path, 256)
+  end
+
+  doc """Load a Hugging Face tokenizer without padding and with a limit that includes special tokens."""
+  fn load_with_limit(path : String, max_tokens : Int) : Result(Tokenizer, String) needs IO.FileRead, IO.Foreign do
+    let? data = read_tokenizer(path)
+    Result.map_err(tokenizer_load(data, max_tokens), fn err -> path ++ ": " ++ err)
+  end
+
+  doc """Load an uncased BERT WordPiece vocab.txt with a limit that includes CLS and SEP."""
+  fn load_bert_vocab(path : String, max_tokens : Int) : Result(Tokenizer, String) needs IO.FileRead, IO.Foreign do
+    let? data = read_tokenizer(path)
+    Result.map_err(tokenizer_load_bert_vocab(data, max_tokens), fn err -> path ++ ": " ++ err)
+  end
+
+  doc """Load a Hugging Face tokenizer.json with padding and truncation disabled."""
+  fn load_raw(path : String) : Result(Tokenizer, String) needs IO.FileRead, IO.Foreign do
+    let? data = read_tokenizer(path)
+    Result.map_err(tokenizer_load_raw(data), fn err -> path ++ ": " ++ err)
+  end
+
+  pfn parse_ids(encoded : String) : Result(List(Int), String) do
+    match encoded do
+    "" -> Ok([])
+    ids -> Result.collect(List.map(String.split(ids, ","), String.to_int))
+    end
+  end
+
+  doc """Encode a single sentence with special tokens using the tokenizer's configured limit."""
+  fn encode(tokenizer : Tokenizer, text : String) : Result(List(Int), String) needs IO.Foreign do
+    Result.flat_map(tokenizer_encode(tokenizer, text), parse_ids)
+  end
+
+  doc """Encode two sequences with special tokens under one limit. Return token IDs and token type IDs."""
+  fn encode_pair(tokenizer : Tokenizer, first : String, second : String) : Result((List(Int), List(Int)), String) needs IO.Foreign do
+    let? encoded = tokenizer_encode_pair(tokenizer, first, second)
+    match String.split_first(encoded, "|") do
+    Some((ids, types)) ->
+      let? token_ids = parse_ids(ids)
+      let? type_ids = parse_ids(types)
+      Ok((token_ids, type_ids))
+    None -> Err("invalid paired tokenizer response")
+    end
+  end
+
+  doc """Encode text without inserting special tokens. Explicit special tokens are retained."""
+  fn encode_raw(tokenizer : Tokenizer, text : String) : Result(List(Int), String) needs IO.Foreign do
+    Result.flat_map(tokenizer_encode_raw(tokenizer, text), parse_ids)
+  end
+
+  doc """Decode token IDs to text, skipping special tokens."""
+  fn decode(tokenizer : Tokenizer, ids : List(Int)) : Result(String, String) needs IO.Foreign do
+    tokenizer_decode(tokenizer, String.join(List.map(ids, int_to_string), ","))
+  end
+
+end

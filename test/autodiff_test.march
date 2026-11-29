@@ -1,0 +1,155 @@
+mod AutodiffTest do
+  needs Ffi
+  -- Forge's combined test runner also runs the file-backed fixtures.
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Autodiff
+  import TensorCpu
+
+  pfn unwrap(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn matrix(rows: Int, cols: Int, entries: List(Float)): TensorCpu.F32Matrix do
+    unwrap(TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(entries)))
+  end
+
+  pfn entries(matrix: TensorCpu.F32Matrix): List(Float) do
+    NativeArray.to_list_f32(TensorCpu.data_f32(matrix))
+  end
+
+  pfn named_gradient(gradients: Map(String, TensorCpu.F32Matrix), name: String): TensorCpu.F32Matrix do
+    match Map.get(gradients, name, Map.str_cmp) do
+      Some(gradient) -> gradient
+      None -> panic("missing gradient for " ++ name)
+    end
+  end
+
+  test "adding one activation twice accumulates both incoming gradients" do
+    let parameters = Map.from_list_string([("w", matrix(1, 2, [0.0, 0.0]))])
+    let ops = [Autodiff.Parameter("w"), Autodiff.Add(0, 0), Autodiff.CrossEntropy(1, [0])]
+    let (loss, gradients) = unwrap(Autodiff.value_and_grad(ops, parameters))
+    assert Math.abs(loss -. 0.69314718056) < 0.0000001
+    assert entries(named_gradient(gradients, "w")) == [-1.0, 1.0]
+  end
+
+  test "distinct nodes naming one parameter accumulate into one gradient" do
+    let zero = matrix(1, 2, [0.0, 0.0])
+    let parameters = Map.from_list_string([("w", zero), ("unused", zero)])
+    let ops = [Autodiff.Parameter("w"), Autodiff.Parameter("w"), Autodiff.Add(0, 1),
+               Autodiff.Parameter("unused"), Autodiff.CrossEntropy(2, [0])]
+    let (_, gradients) = unwrap(Autodiff.value_and_grad(ops, parameters))
+    assert Map.size(gradients) == 1
+    assert entries(named_gradient(gradients, "w")) == [-1.0, 1.0]
+  end
+
+  test "ReLU returns a zero gradient for zero and negative inputs" do
+    let parameters = Map.from_list_string([("x", matrix(1, 3, [-2.0, 0.0, 1.0]))])
+    let ops = [Autodiff.Parameter("x"), Autodiff.Relu(0), Autodiff.CrossEntropy(1, [0])]
+    let (_, gradients) = unwrap(Autodiff.value_and_grad(ops, parameters))
+    match entries(named_gradient(gradients, "x")) do
+      [negative, zero, positive] ->
+        assert negative == 0.0
+        assert zero == 0.0
+        assert Math.abs(positive -. 0.5761168848) < 0.000001
+      _ -> assert false
+    end
+  end
+
+  test "a bias-free linear layer propagates gradients without adding a bias parameter" do
+    let parameters = Map.from_list_string([("w", matrix(2, 1, [0.0, 0.0]))])
+    let ops = [Autodiff.Constant(matrix(1, 1, [2.0])), Autodiff.Parameter("w"),
+               Autodiff.Linear(0, 1, None), Autodiff.CrossEntropy(2, [0])]
+    let (_, gradients) = unwrap(Autodiff.value_and_grad(ops, parameters))
+    assert Map.size(gradients) == 1
+    assert TensorCpu.shape(named_gradient(gradients, "w")) == (2, 1)
+    assert entries(named_gradient(gradients, "w")) == [-1.0, 1.0]
+  end
+
+  test "the graph rejects missing parameters, nonexistent operands and misplaced losses" do
+    let data = Autodiff.Constant(matrix(1, 2, [0.0, 0.0]))
+    let loss = Autodiff.CrossEntropy(0, [0])
+    let params = Map.empty()
+    assert Result.is_err(Autodiff.value_and_grad([], params))
+    assert Result.is_err(Autodiff.value_and_grad([data], params))
+    assert Result.is_err(Autodiff.value_and_grad([data, loss, loss], params))
+    assert Result.is_err(Autodiff.value_and_grad([Autodiff.Parameter("missing"), loss], params))
+    assert Result.is_err(Autodiff.value_and_grad([Autodiff.Relu(0), loss], params))
+    assert Result.is_err(Autodiff.value_and_grad([Autodiff.Relu(1), data, loss], params))
+    assert Result.is_err(Autodiff.value_and_grad([Autodiff.Relu(-1), loss], params))
+    assert Result.is_err(Autodiff.value_and_grad([data, Autodiff.CrossEntropy(1, [0])], params))
+  end
+
+  test "the graph rejects incompatible add, linear, bias and target shapes" do
+    let row = Autodiff.Constant(matrix(1, 2, [1.0, 2.0]))
+    let column = Autodiff.Constant(matrix(2, 1, [1.0, 2.0]))
+    let weights = Autodiff.Constant(matrix(2, 2, [1.0, 0.0, 0.0, 1.0]))
+    let params = Map.empty()
+    assert Result.is_err(Autodiff.value_and_grad([row, column, Autodiff.Add(0, 1), Autodiff.CrossEntropy(2, [0])], params))
+    assert Result.is_err(Autodiff.value_and_grad([row, column, Autodiff.Linear(0, 1, None), Autodiff.CrossEntropy(2, [0])], params))
+    assert Result.is_err(Autodiff.value_and_grad([row, weights, column, Autodiff.Linear(0, 1, Some(2)),
+                                                Autodiff.CrossEntropy(3, [0])], params))
+    assert Result.is_err(Autodiff.value_and_grad([row, Autodiff.CrossEntropy(0, [2])], params))
+  end
+
+  pfn perturb(matrix: TensorCpu.F32Matrix, index: Int, amount: Float): TensorCpu.F32Matrix do
+    let (rows, cols) = TensorCpu.shape(matrix)
+    let data = TensorCpu.data_f32(matrix)
+    let changed = NativeArray.set_f32(data, index, NativeArray.get_f32(data, index) +. amount)
+    unwrap(TensorCpu.from_f32(rows, cols, changed))
+  end
+
+  pfn loss_at(ops: List(Autodiff.Op), parameters: Map(String, TensorCpu.F32Matrix), name: String,
+              matrix: TensorCpu.F32Matrix, index: Int, amount: Float): Float do
+    let modified = Map.insert(parameters, name, perturb(matrix, index, amount), Map.str_cmp)
+    let (loss, _) = unwrap(Autodiff.value_and_grad(ops, modified))
+    loss
+  end
+
+  test "all two-layer MLP gradients match central finite differences" do
+    let input = matrix(2, 2, [-1.0, 2.0, 1.0, -1.0])
+    let parameters = Map.from_list_string([
+      ("w1", matrix(3, 2, [0.5, -0.25, 0.25, 0.5, 1.0, 0.5])),
+      ("b1", matrix(1, 3, [0.125, -0.25, 0.5])),
+      ("w2", matrix(2, 3, [0.25, -0.5, 0.75, -0.5, 0.25, -0.25])),
+      ("b2", matrix(1, 2, [0.125, -0.125]))
+    ])
+    let ops = [Autodiff.Constant(input), Autodiff.Parameter("w1"), Autodiff.Parameter("b1"),
+               Autodiff.Linear(0, 1, Some(2)), Autodiff.Relu(3), Autodiff.Parameter("w2"),
+               Autodiff.Parameter("b2"), Autodiff.Linear(4, 5, Some(6)), Autodiff.CrossEntropy(7, [0, 1])]
+    let (_, gradients) = unwrap(Autodiff.value_and_grad(ops, parameters))
+    assert Map.size(gradients) == 4
+    assert List.all(Map.to_list(parameters), fn pair ->
+      let (name, value) = pair
+      let actual = named_gradient(gradients, name)
+      let data = TensorCpu.data_f32(actual)
+      TensorCpu.shape(actual) == TensorCpu.shape(value) &&
+        List.all(List.range(0, NativeArray.length_f32(data)), fn index ->
+          let plus = loss_at(ops, parameters, name, value, index, 0.001)
+          let minus = loss_at(ops, parameters, name, value, index, -0.001)
+          let expected = (plus -. minus) /. 0.002
+          Math.abs(NativeArray.get_f32(data, index) -. expected) < 0.0002))
+  end
+
+  test "normalized mean pooling propagates the same finite-difference gradient into each token" do
+    let tokens = matrix(2, 2, [1.0, 3.0, 3.0, 1.0])
+    let parameters = Map.from_list_string([("tokens", tokens)])
+    let forward = [Autodiff.Parameter("tokens"), Autodiff.NormalizedMean(0)]
+    let pooled = unwrap(Autodiff.value(forward, parameters))
+    assert TensorCpu.shape(pooled) == (1, 2)
+    assert List.all(entries(pooled), fn value -> Math.abs(value -. 0.707106781) < 0.000001)
+    let graph = List.append(forward, [Autodiff.CrossEntropy(1, [0])])
+    let (_, gradients) = unwrap(Autodiff.value_and_grad(graph, parameters))
+    let data = TensorCpu.data_f32(named_gradient(gradients, "tokens"))
+    assert List.all(List.range(0, 4), fn index ->
+      let plus = loss_at(graph, parameters, "tokens", tokens, index, 0.001)
+      let minus = loss_at(graph, parameters, "tokens", tokens, index, -0.001)
+      Math.abs(NativeArray.get_f32(data, index) -. (plus -. minus) /. 0.002) < 0.0001)
+  end
+end

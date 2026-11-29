@@ -1,0 +1,33 @@
+mod BertEncoderTest do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import BertEncoder
+
+  pfn embeddings(): BertEncoder.Embeddings do
+    {
+      words: NativeArray.from_list_f32([0.0, 0.0]),
+      positions: NativeArray.from_list_f32([0.0, 0.0, 0.0, 0.0]),
+      token_types: Some(NativeArray.from_list_f32([1.0, 3.0, 4.0, 0.0])),
+      norm: { scale: NativeArray.from_list_f32([1.0, 1.0]), bias: NativeArray.from_list_f32([0.0, 0.0]) },
+      hidden: 2,
+      heads: 1,
+      max_tokens: 2
+    }
+  end
+
+  test "BERT looks up a token type row for each token" do
+    let input = embeddings()
+    let single = BertEncoder.encode(input, [0, 0], [], BertEncoder.cpu_projections)
+    let pair = BertEncoder.encode_with_token_types(input, [0, 0], [0, 1], [], BertEncoder.cpu_projections)
+    assert Result.map(single, NativeArray.to_list_f32) == Ok([-1.0, 1.0, -1.0, 1.0])
+    assert Result.map(pair, NativeArray.to_list_f32) == Ok([-1.0, 1.0, 1.0, -1.0])
+  end
+
+  test "BERT rejects mismatched and out-of-range token type IDs" do
+    let input = embeddings()
+    assert Result.is_err(BertEncoder.encode_with_token_types(input, [0, 0], [1], [], BertEncoder.cpu_projections))
+    assert Result.is_err(BertEncoder.encode_with_token_types(input, [0, 0], [0, 2], [], BertEncoder.cpu_projections))
+  end
+end

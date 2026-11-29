@@ -1,0 +1,89 @@
+mod EncoderGradients do
+  needs Ffi
+  needs IO.Console
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import EncoderGrad
+  import TensorCpu
+
+  pfn matrix(rows: Int, cols: Int, values: List(Float)): Result(TensorCpu.F32Matrix, String) do
+    TensorCpu.from_f32(rows, cols, NativeArray.from_list_f32(values))
+  end
+
+  pfn encode_matrix(value: TensorCpu.F32Matrix): JsonValue do
+    let (_, cols) = TensorCpu.shape(value)
+    if cols > 0 do
+      let data = NativeArray.to_list_f32(TensorCpu.data_f32(value))
+      Json.encode_array(List.map(List.chunks(data, cols), fn row ->
+        Json.encode_array(List.map(row, Json.encode_number))))
+    else
+      panic("fixture matrices must have a positive width")
+    end
+  end
+
+  pfn gelu_fixture(): Result(JsonValue, String) do
+    let? x = matrix(2, 3, [-2.0, -0.5, 0.0, 0.5, 1.0, 2.0])
+    let? dy = matrix(2, 3, [1.0, -0.5, 0.25, 2.0, -1.0, 0.75])
+    let? y = EncoderGrad.gelu_forward(x)
+    let? dx = EncoderGrad.gelu_backward(x, dy)
+    Ok(Json.encode_object([
+      ("x", encode_matrix(x)),
+      ("dy", encode_matrix(dy)),
+      ("y", encode_matrix(y)),
+      ("dx", encode_matrix(dx))
+    ]))
+  end
+
+  pfn layer_norm_fixture(): Result(JsonValue, String) do
+    let? x = matrix(2, 3, [0.2, -0.7, 1.1, -0.5, 0.3, 1.4])
+    let? scale = matrix(1, 3, [1.5, -0.75, 0.5])
+    let? bias = matrix(1, 3, [0.25, -0.5, 1.0])
+    let? dy = matrix(2, 3, [-0.8, 0.2, 0.6, 0.9, -1.2, 0.3])
+    let? (dx, dscale, dbias) = EncoderGrad.layer_norm_backward(x, scale, dy)
+    Ok(Json.encode_object([
+      ("x", encode_matrix(x)),
+      ("scale", encode_matrix(scale)),
+      ("bias", encode_matrix(bias)),
+      ("dy", encode_matrix(dy)),
+      ("dx", encode_matrix(dx)),
+      ("dscale", encode_matrix(dscale)),
+      ("dbias", encode_matrix(dbias))
+    ]))
+  end
+
+  pfn attention_fixture(): Result(JsonValue, String) do
+    let heads = 2
+    let? q = matrix(3, 4, [0.2, -0.5, 1.0, 0.3, -0.7, 0.4, 0.6, -0.2, 0.8, 0.1, -0.4, 0.9])
+    let? k = matrix(3, 4, [-0.4, 0.1, 0.7, -0.9, 0.3, 0.5, -0.8, 0.4, 0.6, -0.2, 0.2, 0.8])
+    let? v = matrix(3, 4, [0.9, 0.3, -0.6, 0.5, -0.4, 0.8, 0.4, -0.7, 0.1, -0.9, 0.7, 0.2])
+    let? dy = matrix(3, 4, [0.2, -0.6, 0.7, 0.4, -0.3, 0.8, -0.5, 0.1, 0.9, -0.2, 0.6, -0.8])
+    let? (dq, dk, dv) = EncoderGrad.attention_backward(q, k, v, heads, dy)
+    Ok(Json.encode_object([
+      ("heads", Json.encode_int(heads)),
+      ("q", encode_matrix(q)),
+      ("k", encode_matrix(k)),
+      ("v", encode_matrix(v)),
+      ("dy", encode_matrix(dy)),
+      ("dq", encode_matrix(dq)),
+      ("dk", encode_matrix(dk)),
+      ("dv", encode_matrix(dv))
+    ]))
+  end
+
+  pfn run(): Result(JsonValue, String) do
+    let? gelu = gelu_fixture()
+    let? layer_norm = layer_norm_fixture()
+    let? attention = attention_fixture()
+    Ok(Json.encode_object([("gelu", gelu), ("layer_norm", layer_norm), ("attention", attention)]))
+  end
+
+  fn main(): Unit do
+    match run() do
+      Ok(report) -> Authority.must(println(Json.to_string(report)))
+      Err(message) ->
+        println(message)
+        Authority.must(System.exit(1))
+    end
+  end
+end

@@ -1,0 +1,85 @@
+mod Retrieve do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import MiniLm
+  import Reranker
+
+  type RetrievedPassage = { passage: String, similarity: Float }
+
+  pfn read_passages(path: String): Result(List(String), String) do
+    match File.read_lines(path) do
+      Err(denied) -> Err(Authority.describe(denied))
+      Ok(Err(_)) -> Err("could not read passages from " ++ path)
+      Ok(Ok(lines)) ->
+        let passages = List.filter(List.map(lines, String.trim), fn passage -> passage != "")
+        match passages do
+          Nil -> Err("the corpus must contain at least one passage")
+          _ -> Ok(passages)
+        end
+    end
+  end
+
+  pfn retrieve(model: MiniLm.Model, query: String, passages: List(String), limit: Int)
+      : Result(List(RetrievedPassage), String) do
+    let? query_embedding = MiniLm.embed(model, query)
+    let? candidates = Result.collect(List.map(passages, fn passage ->
+      let? embedding = MiniLm.embed(model, passage)
+      -- MiniLM embeddings are L2 normalized, so the dot product is cosine similarity.
+      let products = NativeArray.map2_f32(query_embedding, embedding, fn (a, b) -> a *. b)
+      Ok({ passage: passage, similarity: NativeArray.sum_f32(products) })))
+    Ok(List.take(List.sort_by(candidates, fn (a, b) -> a.similarity >= b.similarity), limit))
+  end
+
+  pfn encode_retrieved(row: RetrievedPassage): JsonValue do
+    Json.encode_object([
+      ("passage", Json.encode_string(row.passage)),
+      ("similarity", Json.encode_number(row.similarity))
+    ])
+  end
+
+  pfn encode_ranked(row: Reranker.RankedPassage): JsonValue do
+    Json.encode_object([
+      ("passage", Json.encode_string(row.passage)),
+      ("score", Json.encode_number(row.score))
+    ])
+  end
+
+  pfn run(encoder_dir: String, reranker_dir: String, corpus: String, limit: Int, query: String): Result(String, String) do
+    let? _ = if String.trim(query) == "" do Err("QUERY must contain text") else Ok(()) end
+    let? passages = read_passages(corpus)
+    let? encoder = MiniLm.load(encoder_dir)
+    let? shortlist = retrieve(encoder, query, passages, limit)
+    let? reranker = Reranker.load(reranker_dir)
+    let? ranked = Reranker.rerank(reranker, query, List.map(shortlist, fn row -> row.passage))
+    Ok(Json.to_string(Json.encode_object([
+      ("shortlist", Json.encode_array(List.map(shortlist, encode_retrieved))),
+      ("results", Json.encode_array(List.map(ranked, encode_ranked)))
+    ])))
+  end
+
+  pfn report(result: Result(String, String)): Unit do
+    match result do
+      Ok(json) -> Authority.must(println(json))
+      Err(error) ->
+        println(error)
+        Authority.must(System.exit(1))
+    end
+  end
+
+  fn main(): Unit do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons(encoder, Cons(reranker, Cons(corpus, Cons(limit_text, Cons(query, Nil)))))) ->
+        match String.to_int(limit_text) do
+          Ok(limit) when limit > 0 -> report(run(encoder, reranker, corpus, limit, query))
+          _ -> report(Err("TOP_K must be a positive integer"))
+        end
+      _ ->
+        println("Usage: retrieve EMBEDDING_MODEL_DIR RERANKER_MODEL_DIR CORPUS TOP_K QUERY")
+        Authority.must(System.exit(2))
+    end
+  end
+end
