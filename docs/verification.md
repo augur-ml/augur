@@ -16,13 +16,11 @@ Pass `--models-dir` to reuse a different checkpoint cache. `forge test`
 continues to run the small, checkpoint-free tests.
 
 The **Model verification** workflow runs this suite on macOS with Accelerate
-and Linux ARM64 with OpenBLAS. It runs on manual dispatch. Supply a March
-commit with native dependency support and the Linux ARM64 allocator fix, plus
-the BLAS, Tensor CPU, and image codec repositories and commit refs. The workflow
-checks out the packages as siblings and uses the pinned
+and Linux ARM64 with OpenBLAS. It runs on manual dispatch with one input, a
+March ref with native dependency support and the Linux ARM64 allocator fix.
+Forge fetches `blas`, `tensor-cpu` and `image-codec` from the registry at the
+versions in `forge.lock`. The workflow uses the pinned
 [llama.cpp b12734 reference](https://github.com/ggml-org/llama.cpp/releases/tag/b12734).
-For private sibling repositories, configure a read-only
-`MODEL_DEPS_READ_TOKEN` that can access all three.
 
 ## Individual checks
 

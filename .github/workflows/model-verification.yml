@@ -7,30 +7,6 @@ on:
         description: March ref with Forge native dependencies and the Linux ARM64 mimalloc fix
         required: true
         type: string
-      blas_repository:
-        description: GitHub repository (owner/name) for the blas sibling package
-        required: true
-        type: string
-      blas_ref:
-        description: Git ref for blas
-        required: true
-        type: string
-      tensor_cpu_repository:
-        description: GitHub repository (owner/name) for the tensor_cpu sibling package
-        required: true
-        type: string
-      tensor_cpu_ref:
-        description: Git ref for tensor_cpu
-        required: true
-        type: string
-      image_codec_repository:
-        description: GitHub repository (owner/name) for the image_codec sibling package
-        required: true
-        type: string
-      image_codec_ref:
-        description: Git ref for image_codec
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -104,32 +80,9 @@ jobs:
           path: packages/augur
           persist-credentials: false
 
-      - name: Check out the BLAS sibling package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.blas_repository }}
-          ref: ${{ inputs.blas_ref }}
-          path: packages/blas
-          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Check out the tensor CPU sibling package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.tensor_cpu_repository }}
-          ref: ${{ inputs.tensor_cpu_ref }}
-          path: packages/tensor_cpu
-          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
-          persist-credentials: false
-
-      - name: Check out the image codec sibling package
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ inputs.image_codec_repository }}
-          ref: ${{ inputs.image_codec_ref }}
-          path: packages/image_codec
-          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
-          persist-credentials: false
+      - name: Fetch Forge dependencies
+        working-directory: packages/augur
+        run: forge deps
 
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
@@ -170,7 +123,7 @@ jobs:
           OPENBLAS_NUM_THREADS: "2"
           VECLIB_MAXIMUM_THREADS: "2"
         run: |
-          cache="$RUNNER_TEMP/march-ml-models"
+          cache="$RUNNER_TEMP/augur-models"
           forge augur.hf autogluon/chronos-2-small --fetch-only --cache-dir "$cache/hf"
           uv run --python 3.11 scripts/replay_forecasts.py --fetch --verify \
             --cache-dir "$cache/forecast" --model-cache "$cache/hf" --output "$cache/replays"
@@ -180,4 +133,4 @@ jobs:
         env:
           OPENBLAS_NUM_THREADS: "2"
           VECLIB_MAXIMUM_THREADS: "2"
-        run: python3 scripts/verify_models.py --models-dir "$RUNNER_TEMP/march-ml-models" --llama-server "$LLAMA_SERVER"
+        run: python3 scripts/verify_models.py --models-dir "$RUNNER_TEMP/augur-models" --llama-server "$LLAMA_SERVER"
