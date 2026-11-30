@@ -102,6 +102,16 @@ jobs:
           path: packages/augur
           persist-credentials: false
 
+      # Test the March built from march_ref above, not the release that
+      # .march-version pins: with the pin, forge would download that release
+      # (unauthenticated, so macOS runners hit the GitHub API rate limit) and
+      # march_ref would have no effect.
+      - name: Use the March built from march_ref
+        working-directory: packages/augur
+        run: |
+          rm -f .march-version
+          march --version
+
       - name: Fetch Forge dependencies
         working-directory: packages/augur
         run: forge deps
