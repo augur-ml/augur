@@ -249,6 +249,19 @@ with `forge notebook serve`. It runs the cells from the `march_ml` root with
 this project's libraries and its pinned toolchain, wherever you start it.
 Select **Restart & Run All** to run every cell.
 
+- [Live forecast](examples/scroll/forecast_live.scrollmd) loads the pinned
+  daily page-view series, shows it as a table, and forecasts it with the
+  model and horizon you pick: the weekly baseline and the additive model run
+  in the notebook, and Chronos-2 Small reads a forecast made by
+  `examples/forecast_chronos_csv.march` (Chronos passes FP32 arrays to BLAS,
+  which notebook cells cannot do yet). The chart shows history, the median
+  and an 80% interval; a table backtests the baselines on rolling windows.
+  Changing the model redraws the chart without re-running the backtest.
+
+  ```sh
+  forge notebook serve examples/scroll/forecast_live.scrollmd
+  ```
+
 - [Daily backtest](examples/scroll/daily_backtest.scrollmd) computes a weekly
   baseline and charts it against synthetic orders. It runs with no model or
   data downloads.

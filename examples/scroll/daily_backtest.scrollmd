@@ -1,0 +1,33 @@
+# Backtest a weekly forecast
+
+These three weeks of daily orders are synthetic. Hold out the final week and
+predict each day using the count from a week earlier. Run both cells to see
+the mean absolute error (MAE) and compare the forecast with the observed orders.
+
+```march
+let first_week = [96.0, 102.0, 108.0, 112.0, 118.0, 76.0, 68.0]
+let second_week = [99.0, 105.0, 110.0, 116.0, 122.0, 80.0, 71.0]
+let third_week = [104.0, 108.0, 115.0, 118.0, 129.0, 82.0, 75.0]
+let orders = List.concat([first_week, second_week, third_week])
+let week = 7
+let cutoff = List.length(orders) - week
+let history = List.take(orders, cutoff)
+let observed = List.drop(orders, cutoff)
+let forecast = List.drop(history, cutoff - week)
+let errors = List.zip_with(observed, forecast, fn (actual, predicted) -> Math.abs(actual -. predicted))
+let total_error = List.fold_left(errors, 0.0, fn (total, error) -> total +. error)
+let mae = total_error /. int_to_float(week)
+println("Mean absolute error: " ++ to_string(mae) ++ " orders per day")
+```
+
+```march
+import ScrollChart
+
+let days = List.map(List.range(cutoff + 1, List.length(orders) + 1), int_to_float)
+ScrollChart.new()
+  |> ScrollChart.x_label("Day")
+  |> ScrollChart.y_label("Orders")
+  |> ScrollChart.line("Observed", days, observed)
+  |> ScrollChart.line("Weekly naive", days, forecast)
+  |> ScrollChart.show()
+```

@@ -1,0 +1,107 @@
+# French electricity load forecast errors
+
+Compare mean absolute error (MAE) by delivery lead for the weekly naïve
+baseline, Chronos-2 Small with the grid forecast as a covariate, and the grid
+operator forecast itself. Each point aggregates seven replay windows at one
+15-minute lead. The first lead is 0.25 hours and the last is 24 hours.
+
+Generate the replay report using the commands in the repository README, then
+open this notebook with `forge notebook serve examples/scroll/electricity_replay.scrollmd`.
+Cells run from the `march_ml` root, so the report path below is relative to it.
+
+```march
+import ScrollTable
+import ScrollChart
+import ScrollInput
+
+let report_path = ".models/forecast/replay/electricity-report.json"
+let report = match File.read(report_path) do
+  Ok(Ok(text)) -> match Json.parse(text) do
+    Ok(value) -> value
+    Err(message) -> panic("Could not parse the replay report: " ++ message)
+  end
+  _ -> panic("Could not read " ++ report_path ++ ". Generate the replay report first (see the README).")
+end
+let models = match Json.get(report, "models") do
+  Some(Json.Array(items)) -> items
+  _ -> panic("The replay report has no models")
+end
+println("Loaded " ++ to_string(List.length(models)) ++ " models from " ++ report_path)
+```
+
+Every model in the report, with its overall scores. Sort by a column or
+filter the rows to compare them.
+
+```march
+ScrollTable.json_value(Json.Array(models), report_path ++ " → models")
+```
+
+Choose what to plot. Changing a control re-runs only the cells that depend
+on it, so the report is not read again.
+
+```march
+let compare = ScrollInput.select("Compare with the grid operator", ["Weekly naive", "Chronos-2 Small", "Both"], "Both")
+let first_hour = ScrollInput.slider("First lead (hours)", 0, 23, 0)
+let last_hour = ScrollInput.slider("Last lead (hours)", 1, 24, 24)
+let show_interval = ScrollInput.checkbox("Show Chronos 80% interval width", false)
+```
+
+```march
+mod ElectricityReplay do
+  pfn number(row: JsonValue, field: String): Float do
+    match Json.get(row, field) do
+      Some(Json.Number(value)) -> value
+      _ -> float_nan()
+    end
+  end
+
+  pfn by_lead(models: List(JsonValue), id: String): List(JsonValue) do
+    let selected = List.find(models, fn row ->
+      match Json.get(row, "model") do
+        Some(Json.Str(name)) -> name == id
+        _ -> false
+      end)
+    match selected do
+      Some(model) -> match Json.get(model, "by_lead") do
+        Some(Json.Array(rows)) -> rows
+        _ -> []
+      end
+      None -> panic("The replay report is missing model '" ++ id ++ "'")
+    end
+  end
+
+  -- Rows whose lead falls between `first` and `last` hours (inclusive).
+  fn window(models: List(JsonValue), id: String, first: Int, last: Int): List(JsonValue) do
+    List.filter(by_lead(models, id), fn row ->
+      let hours = number(row, "lead") *. 0.25
+      hours >= int_to_float(first) && hours <= int_to_float(last))
+  end
+
+  fn hours(rows: List(JsonValue)): List(Float) do
+    List.map(rows, fn row -> number(row, "lead") *. 0.25)
+  end
+
+  fn field(rows: List(JsonValue), name: String): List(Float) do
+    List.map(rows, fn row -> number(row, name))
+  end
+
+  pfn add_model(c: ScrollChart.Chart, models: List(JsonValue), id: String, name: String, metric: String, first: Int, last: Int): ScrollChart.Chart do
+    let rows = window(models, id, first, last)
+    ScrollChart.line(c, name, hours(rows), field(rows, metric))
+  end
+
+  -- The error chart for the chosen comparison and lead window.
+  fn chart(models: List(JsonValue), compare: String, first: Int, last: Int, show_interval: Bool): ScrollChart.Chart do
+    let c = ScrollChart.new()
+      |> ScrollChart.title("French electricity load forecast errors")
+      |> ScrollChart.x_label("Delivery lead (hours)")
+      |> ScrollChart.y_label("Mean absolute error (MW)")
+    let c = add_model(c, models, "external:grid_operator", "Grid operator", "mae", first, last)
+    let c = if compare != "Chronos-2 Small" do add_model(c, models, "seasonal_naive", "Weekly naive", "mae", first, last) else c end
+    let c = if compare != "Weekly naive" do add_model(c, models, "chronos-2-small-with-covariates", "Chronos-2 Small", "mae", first, last) else c end
+    if show_interval do add_model(c, models, "chronos-2-small-with-covariates", "Chronos 80% interval width", "mean_width_80", first, last) else c end
+  end
+end
+
+ScrollChart.show(ElectricityReplay.chart(models, compare, first_hour, last_hour, show_interval))
+```

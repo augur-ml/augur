@@ -1,0 +1,247 @@
+# Forecast a daily series live
+
+Load a daily series, pick a model and a horizon, and forecast it in the
+notebook. The chart shows recent history, the median forecast and an 80%
+interval; the table backtests the models on the same rolling windows.
+
+The data is Prophet's example of daily log page views for a Wikipedia page,
+cached by the replay commands in the repository README. Open this notebook
+with `forge notebook serve examples/scroll/forecast_live.scrollmd`: cells run
+from the `march_ml` root with this project's libraries.
+
+```march
+import ScrollTable
+import ScrollChart
+import ScrollInput
+import Forecast
+import ForecastBacktest
+
+mod LiveData do
+  needs IO.FileRead
+
+  pfn observation(row: List(String)): Option(Forecast.Observation) do
+    match row do
+      [date, value] ->
+        match (DateTime.parse(String.trim(date)), String.to_float(String.trim(value))) do
+          (Ok(dt), Ok(amount)) -> Some({day: DateTime.to_timestamp(dt) / 86400, value: amount})
+          _ -> None
+        end
+      _ -> None
+    end
+  end
+
+  -- Daily observations from a ds,y CSV, skipping rows that fail to parse.
+  fn read(path: String): List(Forecast.Observation) do
+    match Csv.read_csv(path) do
+      Ok(Ok(Cons(_, rows))) -> List.filter_map(rows, observation)
+      _ -> panic("Could not read " ++ path ++ ". Run the replay commands in the README to fetch it.")
+    end
+  end
+
+  -- The date of a day number as YYYY-MM-DD.
+  fn iso(day: Int): String do
+    DateTime.format(DateTime.from_timestamp(day * 86400), "%Y-%m-%d")
+  end
+end
+
+let data_path = ".models/forecast/example_wp_log_peyton_manning.csv"
+let observations = LiveData.read(data_path)
+let first_day = match observations do
+  Cons(o, _) -> o.day
+  Nil -> panic("No observations")
+end
+let last_day = List.fold_left(observations, first_day, fn (m, o) -> if o.day > m do o.day else m end)
+println("Loaded " ++ to_string(List.length(observations)) ++ " days, " ++ LiveData.iso(first_day) ++ " to " ++ LiveData.iso(last_day))
+```
+
+The raw data. Sort by a column or filter the rows.
+
+```march
+ScrollTable.csv(data_path)
+```
+
+Chronos-2 Small runs natively in March, compiled: it hands its weights to
+BLAS as FP32 arrays, which notebook cells (run by the interpreter) cannot do
+yet. This notebook reads a forecast made by the compiled example; regenerate
+it after changing the data with
+
+```
+forge --offline run --compiled examples/forecast_chronos_csv.march -- \
+  .models/forecast/example_wp_log_peyton_manning.csv 60 \
+  | grep '^{' > .models/forecast/live/peyton-chronos-60.json
+```
+
+```march
+mod ChronosFile do
+  needs IO.FileRead
+
+  pfn number(row: JsonValue, field: String): Float do
+    match Json.get(row, field) do
+      Some(Json.Number(x)) -> x
+      _ -> float_nan()
+    end
+  end
+
+  pfn step(row: JsonValue) do
+    let ds = match Json.get(row, "ds") do
+      Some(Json.Str(s)) -> s
+      _ -> ""
+    end
+    let quantiles = (ds, number(row, "p10"), number(row, "p50"), number(row, "p90"))
+    quantiles
+  end
+
+  pfn steps(document: JsonValue, path: String): Result(List((String, Float, Float, Float)), String) do
+    match Json.get(document, "forecast") do
+      Some(Json.Array(rows)) -> Ok(List.map(rows, step))
+      _ -> Err(path ++ " has no forecast")
+    end
+  end
+
+  -- The precomputed Chronos-2 Small forecast: (date, p10, p50, p90) per day.
+  fn read(path: String): Result(List((String, Float, Float, Float)), String) do
+    match File.read(path) do
+      Ok(Ok(text)) ->
+        match Json.parse(text) do
+          Ok(document) -> steps(document, path)
+          Err(reason) -> Err("Could not parse " ++ path ++ ": " ++ reason)
+        end
+      _ -> Err("No precomputed Chronos forecast at " ++ path ++ "; run the command above")
+    end
+  end
+end
+
+let chronos_forecast = ChronosFile.read(".models/forecast/live/peyton-chronos-60.json")
+match chronos_forecast do
+  Ok(rows) -> println("Chronos-2 Small forecast: " ++ to_string(List.length(rows)) ++ " days")
+  Err(reason) -> println(reason)
+end
+```
+
+```march
+let model = ScrollInput.select("Model", ["Weekly naive", "Additive", "Chronos-2 Small"], "Chronos-2 Small")
+let horizon = ScrollInput.slider("Horizon (days)", 7, 60, 30)
+let shown_history = ScrollInput.slider("History shown (days)", 30, 365, 120)
+let backtest_additive = ScrollInput.checkbox("Backtest the additive model too (slow)", false)
+```
+
+```march
+mod LiveForecast do
+  -- Each forecast step is {date, mid, low, high}: the median and an 80%
+  -- interval (NaN bounds when the model has none).
+
+  -- A baseline's latest forecast with its empirical 80% band, from the
+  -- errors of its last `windows` backtest windows.
+  fn baseline(method: ForecastBacktest.Method, observations: List(Forecast.Observation),
+              horizon: Int, windows: Int): Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+    let options = {horizon: horizon, max_origins: windows, stride: horizon, minimum_history: 28}
+    let? report = ForecastBacktest.evaluate(observations, [method], options)
+    match report.models do
+      Cons(m, _) -> Ok(List.map(m.forecast, fn p ->
+        match p.interval do
+          Some(band) -> {date: LiveData.iso(p.day), mid: p.value, low: band.lower, high: band.upper}
+          None -> {date: LiveData.iso(p.day), mid: p.value, low: float_nan(), high: float_nan()}
+        end))
+      Nil -> Err("no forecast")
+    end
+  end
+
+  fn chronos(rows: Result(List((String, Float, Float, Float)), String),
+             horizon: Int): Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+    let? all = rows
+    Ok(List.map(List.take(all, horizon), fn r ->
+      let (date, p10, p50, p90) = r
+      {date: date, mid: p50, low: p10, high: p90}))
+  end
+
+  fn run(choice: String, chronos_rows: Result(List((String, Float, Float, Float)), String),
+         observations: List(Forecast.Observation), horizon: Int)
+      : Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+    if choice == "Weekly naive" do baseline(ForecastBacktest.SeasonalNaive(7), observations, horizon, 12)
+    else if choice == "Additive" do
+      -- Fitting the additive model is the slow step in notebook cells (about
+      -- half a minute on all eight years), so fit the last two years and take
+      -- the band from four windows.
+      let last = List.fold_left(observations, 0, fn (m, o) -> if o.day > m do o.day else m end)
+      let recent = List.filter(observations, fn o -> o.day > last - 730)
+      baseline(ForecastBacktest.Additive, recent, horizon, 4)
+    else chronos(chronos_rows, horizon)
+    end end
+  end
+
+  fn chart(title: String, steps: List({date: String, mid: Float, low: Float, high: Float}),
+           observations: List(Forecast.Observation), last: Int, shown: Int): ScrollChart.Chart do
+    let recent = List.filter(observations, fn o -> o.day > last - shown)
+    let banded = List.filter(steps, fn s -> s.low == s.low && s.high == s.high)
+    let c = ScrollChart.new()
+      |> ScrollChart.title(title)
+      |> ScrollChart.y_label("log page views")
+      |> ScrollChart.height(360)
+      |> ScrollChart.line_dates("History", List.map(recent, fn o -> LiveData.iso(o.day)), List.map(recent, fn o -> o.value))
+      |> ScrollChart.line_dates("Forecast (median)", List.map(steps, fn s -> s.date), List.map(steps, fn s -> s.mid))
+    if List.is_empty(banded) do c
+    else
+      ScrollChart.band_dates(c, "80% interval", List.map(banded, fn s -> s.date),
+        List.map(banded, fn s -> s.low), List.map(banded, fn s -> s.high))
+    end
+  end
+end
+
+let title = if model == "Chronos-2 Small" do "Chronos-2 Small forecast (precomputed)" else model ++ " forecast" end
+match LiveForecast.run(model, chronos_forecast, observations, horizon) do
+  Ok(steps) -> ScrollChart.show(LiveForecast.chart(title, steps, observations, last_day, shown_history))
+  Err(reason) ->
+    let _ = println("Forecast failed: " ++ reason)
+    ()
+end
+```
+
+How the baselines did on the twelve most recent windows of the chosen
+horizon, using only data available at each cutoff. Mean absolute error (MAE)
+is in log page views; the band columns check each model's empirical 80%
+interval on the newest window. Changing the model leaves this table alone;
+changing the horizon re-runs it.
+
+```march
+mod LiveBacktest do
+  needs IO.Console
+
+  pfn name(method: ForecastBacktest.Method): String do
+    match method do
+      ForecastBacktest.LastValue -> "Last value"
+      ForecastBacktest.SeasonalNaive(_) -> "Weekly naive"
+      ForecastBacktest.ExponentialSmoothing(_) -> "Exponential smoothing"
+      ForecastBacktest.Additive -> "Additive"
+    end
+  end
+
+  pfn number(x: Option(Float)): String do
+    match x do
+      Some(v) -> to_string(Math.round(v *. 10000.0) /. 10000.0)
+      None -> ""
+    end
+  end
+
+  fn table(observations: List(Forecast.Observation), horizon: Int, with_additive: Bool): Unit do
+    let baselines = [ForecastBacktest.LastValue, ForecastBacktest.SeasonalNaive(7),
+                     ForecastBacktest.ExponentialSmoothing(0.3)]
+    let methods = if with_additive do List.append(baselines, [ForecastBacktest.Additive]) else baselines end
+    let options = {horizon: horizon, max_origins: 12, stride: horizon, minimum_history: 28}
+    match ForecastBacktest.evaluate(observations, methods, options) do
+      Ok(report) ->
+        ScrollTable.rows(["model", "MAE", "targets scored", "80% band coverage", "80% band width"],
+          List.map(report.models, fn m ->
+            let coverage = if m.interval_check.scored > 0 do
+              Some(int_to_float(m.interval_check.covered) /. int_to_float(m.interval_check.scored))
+            else None end
+            [name(m.method), number(m.score.mae), to_string(m.score.scored),
+             number(coverage), number(m.interval_check.mean_width)]))
+      Err(reason) ->
+        let _ = println("Backtest failed: " ++ reason)
+        ()
+    end
+  end
+end
+
+LiveBacktest.table(observations, horizon, backtest_additive)
+```
