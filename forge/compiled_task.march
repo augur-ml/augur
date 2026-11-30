@@ -1,0 +1,46 @@
+mod CompiledTask do
+  needs IO.Console
+  needs IO.Process
+
+  fn say(message: String): Unit do
+    Authority.must(println(message))
+  end
+
+  fn fail(message: String): Unit do
+    Authority.must(IO.warn(message))
+    Authority.must(System.exit(1))
+  end
+
+  pfn show_result(result: Process.ProcessResult, command: String, label: String): Unit do
+    let prefix = command ++ " result "
+    let output = Process.stdout(result)
+    let response = List.find(String.split(output, "\n"), fn line -> String.starts_with(line, prefix))
+    match response do
+      Some(line) ->
+        let start = String.byte_size(prefix)
+        match Json.parse(String.slice_bytes(line, start, String.byte_size(line) - start)) do
+          Ok(Str(message)) ->
+            if Process.exit_code(result) == 0 do say(message) else fail(message) end
+          _ -> fail("Invalid response from the " ++ label)
+        end
+      None ->
+        let build_log = String.trim(output ++ "\n" ++ Process.stderr(result))
+        fail("The " ++ label ++ " did not return a result\n" ++ build_log)
+    end
+  end
+
+  fn run(command: String, label: String, example: String, args: List(String)): Unit do
+    match Authority.must(System.argv()) do
+      Cons(_, Cons(task_path, _)) ->
+        let project = Path.dirname(Path.dirname(task_path))
+        let runner = Path.join_all([project, "examples", example])
+        let invocation = List.append(["run", "--compiled", runner, "--"], args)
+        match Process.run("forge", invocation) do
+          Err(denied) -> fail(Authority.describe(denied))
+          Ok(Err(error)) -> fail(error)
+          Ok(Ok(result)) -> show_result(result, command, label)
+        end
+      _ -> fail("Forge did not supply a path for the " ++ command ++ " task")
+    end
+  end
+end

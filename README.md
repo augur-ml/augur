@@ -3,14 +3,14 @@
 March ML runs local CPU inference, small-model training, and daily forecasting in March. It provides
 384-value sentence embeddings from all-MiniLM-L6-v2, BGE Small English v1.5, and E5-small-v2,
 English sentiment classification from DistilBERT SST-2, passage reranking from MS MARCO
-MiniLM-L6-v2, and greedy text generation with a KV cache from Qwen3-0.6B,
+MiniLM-L6-v2, image classification with ViT Base, and greedy text generation with a KV cache from Qwen3-0.6B,
 Qwen2.5-0.5B-Instruct, and SmolLM2-135M-Instruct.
 
 ## Build
 
-Keep the `blas` and `tensor_cpu` Forge projects in sibling directories. Use
+Keep the `blas`, `tensor_cpu`, and `image_codec` Forge projects in sibling directories. Use
 March with the compiled FP32 FFI and Forge with OS-scoped FFI tables and
-`[ffi] dependencies`, plus a C compiler and Cargo. Forge selects Apple
+`[ffi] dependencies`, plus a C compiler and Rust 1.88 or later. Forge selects Apple
 Accelerate on macOS and OpenBLAS on Linux. On Debian and Ubuntu, install
 `libopenblas-dev`. [Forge OS selectors](https://github.com/march-language/march/pull/1358)
 
@@ -32,7 +32,7 @@ forge --offline march_ml.hf sentence-transformers/all-MiniLM-L6-v2 "An example s
 forge march_ml.hf Qwen/Qwen2.5-0.5B-Instruct-GGUF "Write a greeting." --variant q8_0 --max-tokens 16
 ```
 
-The task selects the embedding, sentiment, reranking, or generation loader
+The task selects the embedding, sentiment, image classification, reranking, or generation loader
 from the model ID. It prints inference results as JSON. For a reranker,
 give the query followed by one or more passage arguments. `--fetch-only`
 prints the verified snapshot directory. GGUF defaults to `q4_0` and also
@@ -58,7 +58,7 @@ let result = HuggingFace.load("sentence-transformers/all-MiniLM-L6-v2",
 ```
 
 On success, match `HuggingFace.Embedder`, `HuggingFace.Classifier`,
-`HuggingFace.PassageReranker`, or `HuggingFace.TextGenerator` to call the
+`HuggingFace.ImageClassifier`, `HuggingFace.PassageReranker`, or `HuggingFace.TextGenerator` to call the
 corresponding model API. `HuggingFace.prepare` takes the same arguments and
 returns the verified directory. Build callers with the native providers
 below and grant `IO.FileRead`, `IO.FileWrite`, `IO.Process`, `IO.Foreign`,
@@ -72,23 +72,25 @@ under `[deps]`. Keep the native provider opt-ins in the app manifest.
   opted-in native bindings.
 - `blas` owns the platform BLAS binding. `tensor_cpu` builds dense matrix
   operations on that binding.
+- `image_codec` decodes images to RGB and provides bilinear resizing.
+  ViT defines its own input size and normalization in `march_ml`.
 - `march_ml` owns model loaders, tokenization, inference graphs, and private
   native kernels. `Nn` provides shared CPU operations for dense projections,
   normalization, and attention. `Train` provides linear gradients, mean
   cross-entropy, and SGD on FP32 matrices. `HuggingFace` resolves pinned
-  snapshots and hands them to `MiniLm`, `DistilBert`, `Reranker`, or `Decoder`.
+  snapshots and hands them to `MiniLm`, `DistilBert`, `Reranker`, `Vit`, or `Decoder`.
 - The optional `tensor_metal` package provides Apple GPU matrix multiplication
   for applications that select it. The CPU backend is the default.
 
 An application using `HuggingFace` can grant the needed capabilities on its
-path dependency and opt in to both native providers:
+path dependency and opt in to the native providers:
 
 ```toml
 [deps]
 march_ml = { path = "../march_ml", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
 
 [ffi]
-dependencies = ["march_ml", "blas"]
+dependencies = ["march_ml", "blas", "image_codec"]
 ```
 
 Verify a tagged release in an isolated consumer with Python 3.11 or later.
@@ -142,6 +144,187 @@ available by each cutoff for the baseline.
 Across the 90 held-out days in the pinned example, mean absolute error was
 `0.3861` for March, `0.3841` for Prophet 1.5.0, and `0.4769` for the same-weekday
 baseline. These are errors in the dataset's log page-view units.
+
+### Backtest daily data from CSV
+
+Give the example a `ds,y` CSV with ISO dates, such as `2025-01-01`, and one
+finite value per observed day.
+
+```sh
+forge --offline run --compiled examples/forecast_csv.march -- daily.csv
+```
+
+The JSON report compares last value, weekly seasonal naïve, exponential
+smoothing with alpha `0.3`, and the default additive fit. Each method returns
+a 14-day forecast, overall mean absolute error, and error by lead over
+up to twelve recent 14-day windows with observed targets. A missing target
+is skipped, and an unseen seasonal phase uses the latest observed value.
+The report lists the candidate methods so you can choose from the results.
+
+When a lead has at least four backtest errors, its forecast includes an
+empirical 80% prediction band and the number of errors used. `interval_check` reports
+coverage and average width on the newest usable window using only outcomes
+available at that window's cutoff. For short histories the corresponding
+scores or bands are `null`. Use `ForecastBacktest.evaluate` to change the
+horizon, stride, history requirement, or candidate methods from March.
+
+### Backtest and predict with one Forge task
+
+```sh
+forge --offline march_ml.forecast backtest backtest.json
+forge --offline march_ml.forecast predict next-forecast.json
+```
+
+Use one request format for both commands. `predict` takes one entry in
+`origins`. `backtest` takes one or more entries and evaluates them in cutoff
+order. Any requested Chronos variant reuses the standard Forge Hub cache
+or the directory supplied with `--cache-dir`.
+
+```json
+{
+  "step_seconds": 3600,
+  "horizon": 2,
+  "origins": [{"cutoff": 7200, "start": 10800}],
+  "observations": [
+    {"at": 0, "available_at": 3600, "value": 100},
+    {"at": 3600, "available_at": 7200, "value": 104},
+    {"at": 10800, "available_at": 14400, "value": 110},
+    {"at": 14400, "available_at": 18000, "value": 114}
+  ],
+  "covariates": [
+    {"name": "grid", "at": 10800, "issued_at": 7000, "value": 108},
+    {"name": "grid", "at": 14400, "issued_at": 7000, "value": 112}
+  ],
+  "models": ["last_value", "external:grid"]
+}
+```
+
+Timestamps are integer Unix seconds on a UTC grid. Omit observations for
+gaps. `available_at` defaults to the observation timestamp. Set it explicitly
+when a value is published later. A cutoff uses observations timestamped
+before it and available by it. For each named covariate and target time,
+the task selects the most recent vintage issued by the cutoff. The optional
+`start` defaults to the cutoff. The gap from cutoff to start and the delivery
+horizon can total up to 1,024 steps. Set `include_gap_covariates` to `false`
+to pass future covariates only for the delivery period. Models use up to
+8,192 history steps.
+
+The model names are `last_value`, `seasonal_naive`,
+`exponential_smoothing`, `additive`, `chronos-2-small`, and
+`chronos-2-small-with-covariates`. `seasonal_period` sets the number of steps
+per season and defaults to a week when the cadence divides it. The additive
+model uses elapsed time for its calendar terms. Chronos accepts up to seven
+named numeric covariates.
+
+Use `external:<name>` to score a supplied forecast and `bias:<name>` to
+train a median error correction per delivery lead. A lead gets zero
+correction until at least three earlier forecast errors were available by
+the current cutoff. Include `training_origins` in a prediction request to
+supply earlier historical windows for fitting the correction. In a backtest,
+each earlier evaluation window also becomes eligible for subsequent cutoffs.
+
+Backtests report MAE, mean pinball loss across P10/P50/P90, 80% interval
+coverage and width, metrics by delivery lead, and process CPU and elapsed
+time per fold. Interval metrics are null for point-only models. Prediction
+returns timestamped forecasts. `ForecastSeries` owns the time grid and
+information available at each cutoff. `ForecastReplay.run` accepts a model callback and
+implements rolling replay, scoring, and local bias fitting. `ForecastModels` supplies the model adapters.
+
+The optional replay command prepares the pinned page-view and Foretec
+datasets and runs both cases through the offline Forge task. For these
+historical fixtures, actuals are treated as available at interval end
+because the dataset gives their delivery time. The electricity replay uses
+the grid operator forecasts archived at the day-ahead cutoff. It uses
+delivery-period future covariates to match the upstream reference replay.
+
+```sh
+forge march_ml.hf autogluon/chronos-2-small --fetch-only
+uv run --python 3.11 scripts/replay_forecasts.py --fetch --verify
+```
+
+### Explore forecasts in Scroll
+
+Install [Scroll](https://github.com/march-language/scroll) and open a notebook
+with `forge notebook serve`. It runs the cells from the `march_ml` root with
+this project's libraries and its pinned toolchain, wherever you start it.
+Select **Restart & Run All** to run every cell.
+
+- [Daily backtest](examples/scroll/daily_backtest.scrollmd) computes a weekly
+  baseline and charts it against synthetic orders. It runs with no model or
+  data downloads.
+
+  ```sh
+  forge notebook serve examples/scroll/daily_backtest.scrollmd
+  ```
+
+- [Electricity replay](examples/scroll/electricity_replay.scrollmd) shows the
+  replay report as a table and charts error by delivery lead for the grid
+  operator, the weekly baseline and Chronos-2 Small. Controls choose the
+  comparison and the lead window; changing one re-draws the chart without
+  reading the report again. Run the replay commands above first to create
+  `.models/forecast/replay/electricity-report.json`.
+
+  ```sh
+  forge notebook serve examples/scroll/electricity_replay.scrollmd
+  ```
+
+### Run a pinned Chronos-2 Small forecast
+
+```sh
+forge march_ml.hf autogluon/chronos-2-small --fetch-only
+forge --offline march_ml.hf autogluon/chronos-2-small --input-json forecast.json
+```
+
+```json
+{
+  "history": [100.0, 104.0, null, 113.0, 116.0, 119.0],
+  "horizon": 2,
+  "covariates": [
+    {"past": [0, 0, 0, 1, 1, 1], "future": [1, 0]}
+  ]
+}
+```
+
+Supply one target on a regular grid. Use `null` to retain the position of a
+missing observation. Each optional numeric covariate aligns with the history
+and horizon. The loader uses the latest 8192 history steps, supports 1 to
+1024 forecast steps and up to seven covariates, and returns rows in P10, P50,
+P90 order. From March, call `HuggingFace.load` with the same model ID and pass
+the model inside `HuggingFace.Forecaster` to `Chronos2.predict`. Use
+`float_nan()` for missing entries in the March API.
+
+```sh
+uv run --python 3.11 scripts/verify_chronos.py
+uv run --python 3.11 scripts/benchmark_forecasting.py --fetch
+uv run --offline --python 3.11 scripts/benchmark_forecasting.py
+```
+
+The optional verifier compares March against the upstream Chronos CPU pipeline
+on the same offline checkpoint. The separate benchmark compares the two
+upstream CPU references and runs the daily baselines through March. It checks
+checkpoint and data hashes and reports mean absolute error of the P50 forecast, pinball loss, 80% interval coverage and width, and warm inference
+time. `--fetch` populates the benchmark cache. Subsequent runs read it locally.
+
+| Workload | Weekly naïve MAE | Chronos-2 Small MAE | Timestral-28M MAE |
+| --- | ---: | ---: | ---: |
+| Daily log page views | 0.369 | 0.330 | 0.311 |
+| France electricity load, target only | 946 MW | 699 MW | 656 MW |
+| France electricity load, with grid forecast | 946 MW | 697 MW | 664 MW |
+
+The daily benchmark uses the same 12 cutoffs and 167 targets as the CSV
+example. The electricity benchmark uses 672 quarters across seven complete
+delivery days, with the target history cut off at the 11:30 Europe/Paris
+gate. France's grid forecast is the previously issued `tso_cutoff`
+series. Used directly, it scored 617 MW MAE. With it as a covariate, the
+Chronos 80% interval covered 82% of quarters and averaged 3,481 MW wide,
+compared with 74% coverage and 2,148 MW without the covariate.
+[Foretec Energy Bench data (CC BY 4.0)](https://huggingface.co/datasets/ujohn33/foretec-energy-bench)
+
+### Prototype Chronos on Metal
+
+The optional [Chronos Metal benchmark](examples/forecast_metal/README.md)
+runs the encoder on the Apple GPU and compares forecast parity, warm
+latency, and first-run graph cost against Accelerate.
 
 ## CPU training
 
@@ -389,29 +572,56 @@ forge run --compiled examples/generate.march -- --gguf \
   "$weights" "$(dirname "$weights")/tokenizer.json" "What is two plus two?" 8
 ```
 
+## Classify an image
+
+```sh
+forge march_ml.hf google/vit-base-patch16-224 --fetch-only
+forge --offline march_ml.hf google/vit-base-patch16-224 /path/to/image.heic
+```
+
+The task accepts JPEG, PNG, WebP, GIF, TIFF, BMP, and HEIC. For animated GIF and WebP,
+it classifies the first frame. For multi-page TIFF, it classifies the first page.
+It classifies the primary image in HEIC and supports 48 MP JPEG and HEIC sources.
+macOS uses Image I/O. Linux HEIC support requires `libheif.so.1` with an HEVC decoder.
+The task returns 1,000 raw ImageNet logits and the five highest-ranked labels
+with softmax scores. It asks the codec for `224 × 224` RGB and uses the checkpoint's
+channel mean and standard deviation of `0.5`. In March code, use
+`Vit.preprocess_path` and `Vit.logits_from_pixels` with a model from
+`HuggingFace.ImageClassifier`. `Vit.top_classes` gives ranked class IDs,
+labels, and scores.
+
+Run the opt-in Candle comparison after fetching the pinned model. The
+verifier tests both non-square JPEG and PNG inputs and compares every logit
+and the top-five labels and probabilities. It builds the pinned Rust CPU
+reference with Cargo and requires Rust 1.89 or later.
+
+```sh
+python3 scripts/verify_vit.py
+```
+
 ## Reference checks
 
-Run the full model suite explicitly with Python 3.11+, `uv`, Forge, and
-`llama-server` available:
+Run the full model suite explicitly with Python 3.11+, `uv`, Forge,
+Rust 1.89 or later, and `llama-server` available:
 
 ```sh
 python3 scripts/verify_models.py --llama-server /path/to/llama-server
 ```
 
 The suite uses revision-pinned downloads, verifies each asset's SHA-256, and
-runs CPU reference checks for eight SafeTensors checkpoints and both Qwen2.5
-GGUF variants. It uses `.models/` by default, with E5 cached under `.models/hf/`.
+runs CPU reference checks for nine SafeTensors checkpoints and both Qwen2.5
+GGUF variants. It uses `.models/` by default, with E5 and ViT cached under `.models/hf/`.
 Pass `--models-dir` to reuse a different checkpoint cache. `forge test`
 continues to run the small, checkpoint-free tests.
 
 The **Model verification** workflow runs this suite on macOS with Accelerate
 and Linux ARM64 with OpenBLAS. It runs on manual dispatch. Supply a March
 commit with native dependency support and the Linux ARM64 allocator fix, plus
-the BLAS and Tensor CPU repositories and commit refs. The workflow checks
-out the three packages as siblings and uses the pinned
+the BLAS, Tensor CPU, and image codec repositories and commit refs. The workflow
+checks out the packages as siblings and uses the pinned
 [llama.cpp b12734 reference](https://github.com/ggml-org/llama.cpp/releases/tag/b12734).
 For private sibling repositories, configure a read-only
-`MODEL_DEPS_READ_TOKEN` that can access both.
+`MODEL_DEPS_READ_TOKEN` that can access all three.
 
 ### Individual checks
 

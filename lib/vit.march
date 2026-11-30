@@ -1,0 +1,323 @@
+mod Vit do
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import BertEncoder
+  import ImageCodec
+  import Nn
+  import SafeTensors
+  import TensorCpu
+
+  let image_side = 224
+  let channels = 3
+  let patch_side = 16
+  let plane_size = image_side * image_side
+  let patches_per_side = image_side / patch_side
+  let patch_count = patches_per_side * patches_per_side
+  let patch_area = patch_side * patch_side
+  let patch_features = channels * patch_area
+  let token_count = patch_count + 1
+  let hidden = 768
+  let intermediate = 3072
+  let heads = 12
+  let layer_count = 12
+  let class_count = 1000
+
+  type RankedClass = { id: Int, label: String, score: Float }
+
+  ptype VitEncoderLayer = {
+    before_attention: BertEncoder.Norm,
+    query: BertEncoder.Linear(TensorCpu.F32Matrix),
+    key: BertEncoder.Linear(TensorCpu.F32Matrix),
+    value: BertEncoder.Linear(TensorCpu.F32Matrix),
+    attention_output: BertEncoder.Linear(TensorCpu.F32Matrix),
+    before_mlp: BertEncoder.Norm,
+    expand: BertEncoder.Linear(TensorCpu.F32Matrix),
+    project: BertEncoder.Linear(TensorCpu.F32Matrix)
+  }
+
+  opaque type Model = Loaded({
+    patch_projection: BertEncoder.Linear(TensorCpu.F32Matrix),
+    cls_token: NativeF32Arr,
+    positions: NativeF32Arr,
+    layers: List(VitEncoderLayer),
+    final_norm: BertEncoder.Norm,
+    classifier: BertEncoder.Linear(TensorCpu.F32Matrix),
+    labels: Map(Int, String)
+  })
+
+  pfn read_json(path: String): Result(Json.JsonValue, String) do
+    match File.read(path) do
+      Err(denied) -> Err(Authority.describe(denied))
+      Ok(Err(_)) -> Err("could not read " ++ path)
+      Ok(Ok(data)) -> Result.map_err(Json.parse(data), fn error -> path ++ ": " ++ error)
+    end
+  end
+
+  pfn read_labels(config: Json.JsonValue): Result(Map(Int, String), String) do
+    match Json.get(config, "id2label") do
+      Some(Json.Object(entries) as labels) ->
+        if List.length(entries) != class_count do
+          Err("ViT config.json must have exactly 1000 id2label entries")
+        else
+          let? pairs = Result.collect(List.map(List.range(0, class_count), fn id ->
+            match Json.get(labels, int_to_string(id)) do
+              Some(Json.Str(label)) ->
+                if String.is_empty(label) do
+                  Err("empty ViT id2label value for class " ++ int_to_string(id))
+                else
+                  Ok((id, label))
+                end
+              _ -> Err("missing ViT id2label value for class " ++ int_to_string(id))
+            end))
+          Ok(Map.from_list_int(pairs))
+        end
+      _ -> Err("ViT config.json must have an id2label object")
+    end
+  end
+
+  pfn half_per_channel(config: Json.JsonValue, field: String): Bool do
+    match Json.get(config, field) do
+      Some(Json.Array([Json.Number(red), Json.Number(green), Json.Number(blue)])) ->
+        red == 0.5 && green == 0.5 && blue == 0.5
+      _ -> false
+    end
+  end
+
+  pfn validate_preprocessor(config: Json.JsonValue): Result(Unit, String) do
+    let size_matches = match Json.get(config, "size") do
+      Some(Json.Number(side)) -> side == int_to_float(image_side)
+      _ -> false
+    end
+    let bilinear = match Json.get(config, "resample") do
+      None -> true
+      -- Hugging Face stores the Pillow resampling enum as an integer.
+      Some(Json.Number(method)) -> method == 2.0
+      _ -> false
+    end
+    let rescale = match (Json.get(config, "do_rescale"), Json.get(config, "rescale_factor")) do
+      (None | Some(Json.Bool(true)), None) -> true
+      (None | Some(Json.Bool(true)), Some(Json.Number(factor))) -> factor == 1.0 /. 255.0
+      _ -> false
+    end
+    match (Json.get(config, "do_resize"), Json.get(config, "do_normalize")) do
+      (Some(Json.Bool(true)), Some(Json.Bool(true))) ->
+        if size_matches && bilinear && rescale &&
+           half_per_channel(config, "image_mean") && half_per_channel(config, "image_std") do
+          Ok(())
+        else
+          Err("unsupported ViT preprocessor configuration")
+        end
+      _ -> Err("ViT preprocessor requires resizing and normalization")
+    end
+  end
+
+  pfn read_linear(archive: SafeTensors.Archive, name: String, input: Int, output: Int)
+      : Result(BertEncoder.Linear(TensorCpu.F32Matrix), String) do
+    BertEncoder.read_linear(archive, BertEncoder.cpu_weights, name, input, output)
+  end
+
+  pfn read_layer(archive: SafeTensors.Archive, index: Int): Result(VitEncoderLayer, String) do
+    let prefix = "vit.encoder.layer." ++ int_to_string(index)
+    let? before_attention = BertEncoder.read_norm(archive, prefix ++ ".layernorm_before", hidden)
+    let? query = read_linear(archive, prefix ++ ".attention.attention.query", hidden, hidden)
+    let? key = read_linear(archive, prefix ++ ".attention.attention.key", hidden, hidden)
+    let? value = read_linear(archive, prefix ++ ".attention.attention.value", hidden, hidden)
+    let? attention_output = read_linear(archive, prefix ++ ".attention.output.dense", hidden, hidden)
+    let? before_mlp = BertEncoder.read_norm(archive, prefix ++ ".layernorm_after", hidden)
+    let? expand = read_linear(archive, prefix ++ ".intermediate.dense", hidden, intermediate)
+    let? project = read_linear(archive, prefix ++ ".output.dense", intermediate, hidden)
+    Ok({ before_attention: before_attention, query: query, key: key, value: value,
+         attention_output: attention_output, before_mlp: before_mlp, expand: expand, project: project })
+  end
+
+  doc """Load local Google ViT-Base/16 ImageNet classification weights and metadata."""
+  fn load(directory: String): Result(Model, String) do
+    let? config = read_json(Path.join(directory, "config.json"))
+    let? labels = read_labels(config)
+    let? preprocessor = read_json(Path.join(directory, "preprocessor_config.json"))
+    let? _ = validate_preprocessor(preprocessor)
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    let prefix = "vit.embeddings.patch_embeddings.projection"
+    -- The stored Conv2d kernel is already contiguous in output-channel, input-channel, y, x order.
+    let? stored = SafeTensors.f32(archive, prefix ++ ".weight", [hidden, channels, patch_side, patch_side])
+    let? weight = BertEncoder.cpu_weights(stored, hidden, patch_features)
+    let? bias = SafeTensors.f32(archive, prefix ++ ".bias", [hidden])
+    let? cls_token = SafeTensors.f32(archive, "vit.embeddings.cls_token", [1, 1, hidden])
+    let? positions = SafeTensors.f32(archive, "vit.embeddings.position_embeddings", [1, token_count, hidden])
+    let? layers = Result.collect(List.map(List.range(0, layer_count), fn index -> read_layer(archive, index)))
+    let? final_norm = BertEncoder.read_norm(archive, "vit.layernorm", hidden)
+    let? classifier = read_linear(archive, "classifier", hidden, class_count)
+    Ok(Loaded({
+      patch_projection: { weight: weight, bias: bias }, cls_token: cls_token, positions: positions,
+      layers: layers, final_norm: final_norm, classifier: classifier, labels: labels
+    }))
+  end
+
+  pfn channel_planes(rgb: NativeU8Arr, output: NativeF32Arr, index: Int): NativeF32Arr do
+    if index == channels * plane_size do
+      output
+    else
+      let source = (index % plane_size) * channels + index / plane_size
+      let value = int_to_float(NativeArray.get_u8(rgb, source)) /. 255.0
+      channel_planes(rgb, NativeArray.set_f32(output, index, value), index + 1)
+    end
+  end
+
+  pfn normalize_rgb(image: ImageCodec.RgbImage): Result(NativeF32Arr, String) do
+    let size = NativeArray.length_u8(image.pixels)
+    if size > 0 && size == channels * plane_size do
+      let output = NativeArray.make_f32(size, 0.0)
+      -- Round the rescaled bytes to f32 before applying the mean and standard deviation.
+      let scaled = channel_planes(image.pixels, output, 0)
+      Ok(NativeArray.map_f32(scaled, fn value -> (value -. 0.5) /. 0.5))
+    else
+      Err("ViT resize did not return 224×224 packed RGB pixels")
+    end
+  end
+
+  doc """Resize RGB to 224×224 and return normalized f32 pixels in RGB channel-major order."""
+  fn preprocess(image: ImageCodec.RgbImage): Result(NativeF32Arr, String) do
+    let? resized = ImageCodec.resize_bilinear(image, image_side, image_side)
+    normalize_rgb(resized)
+  end
+
+  doc """Decode a local image at model size and return normalized RGB channel planes."""
+  fn preprocess_path(path: String): Result(NativeF32Arr, String) do
+    let? resized = ImageCodec.decode_resized(path, image_side, image_side)
+    normalize_rgb(resized)
+  end
+
+  pfn fill_patch_rows(pixels: NativeF32Arr, output: NativeF32Arr, index: Int): NativeF32Arr do
+    if index == patch_count * patch_features do
+      output
+    else
+      let patch = index / patch_features
+      let feature = index % patch_features
+      let channel = feature / patch_area
+      let y = (patch / patches_per_side) * patch_side + (feature / patch_side) % patch_side
+      let x = (patch % patches_per_side) * patch_side + feature % patch_side
+      let pixel = NativeArray.get_f32(pixels, (channel * image_side + y) * image_side + x)
+      fill_patch_rows(pixels, NativeArray.set_f32(output, index, pixel), index + 1)
+    end
+  end
+
+  doc """Arrange a 3×224×224 channel-major image as 196 row-major patches of shape 3×16×16."""
+  fn patch_rows(pixels: NativeF32Arr): Result(NativeF32Arr, String) do
+    let size = NativeArray.length_f32(pixels)
+    if size > 0 && size == channels * plane_size do
+      Ok(fill_patch_rows(pixels, NativeArray.make_f32(size, 0.0), 0))
+    else
+      Err("ViT expects 3×224×224 channel-major pixels")
+    end
+  end
+
+  pfn embed(cls: NativeF32Arr, patches: NativeF32Arr, positions: NativeF32Arr, index: Int): NativeF32Arr do
+    if index == token_count * hidden do
+      positions
+    else
+      let token = if index < hidden do
+        NativeArray.get_f32(cls, index)
+      else
+        NativeArray.get_f32(patches, index - hidden)
+      end
+      let value = token +. NativeArray.get_f32(positions, index)
+      embed(cls, patches, NativeArray.set_f32(positions, index, value), index + 1)
+    end
+  end
+
+  pfn project(x: NativeF32Arr, tokens: Int, weights: BertEncoder.Linear(TensorCpu.F32Matrix), gelu: Bool)
+      : Result(NativeF32Arr, String) do
+    BertEncoder.project_linear(BertEncoder.cpu_projections, x, tokens, weights, gelu)
+  end
+
+  pfn run_layer(x: NativeF32Arr, layer: VitEncoderLayer): Result(NativeF32Arr, String) do
+    let? norm = Nn.layer_norm(x, None, layer.before_attention.scale, layer.before_attention.bias)
+    let? q = project(norm, token_count, layer.query, false)
+    let? k = project(norm, token_count, layer.key, false)
+    let? v = project(norm, token_count, layer.value, false)
+    let? context = Nn.encoder_attention(q, k, v, hidden, heads)
+    let? projected = project(context, token_count, layer.attention_output, false)
+    let mixed = NativeArray.map2_f32(x, projected, fn (a, b) -> a +. b)
+    let? mlp_input = Nn.layer_norm(mixed, None, layer.before_mlp.scale, layer.before_mlp.bias)
+    let? expanded = project(mlp_input, token_count, layer.expand, true)
+    let? output = project(expanded, token_count, layer.project, false)
+    Ok(NativeArray.map2_f32(mixed, output, fn (a, b) -> a +. b))
+  end
+
+  pfn encode(x: NativeF32Arr, layers: List(VitEncoderLayer)): Result(NativeF32Arr, String) do
+    match layers do
+      Nil -> Ok(x)
+      Cons(layer, rest) ->
+        let? next = run_layer(x, layer)
+        encode(next, rest)
+    end
+  end
+
+  doc """Compute the 1000 raw class logits from 3×224×224 normalized RGB pixels."""
+  fn logits_from_pixels(model: Model, pixels: NativeF32Arr): Result(NativeF32Arr, String) do
+    match model do
+      Loaded(weights) ->
+        let? rows = patch_rows(pixels)
+        let? patches = project(rows, patch_count, weights.patch_projection, false)
+        let embeddings = embed(weights.cls_token, patches, weights.positions, 0)
+        let? encoded = encode(embeddings, weights.layers)
+        -- Layer normalization is per token, and the classifier only consumes CLS.
+        let cls = BertEncoder.first_token(encoded, hidden)
+        let? normalized = Nn.layer_norm(cls, None, weights.final_norm.scale, weights.final_norm.bias)
+        project(normalized, 1, weights.classifier, false)
+    end
+  end
+
+  doc """Preprocess one RGB image and compute the raw class logits."""
+  fn logits(model: Model, image: ImageCodec.RgbImage): Result(NativeF32Arr, String) do
+    let? pixels = preprocess(image)
+    logits_from_pixels(model, pixels)
+  end
+
+  doc """
+  Return (class ID, probability) pairs ordered by descending logit and ascending ID on ties.
+  Softmax includes every logit. The requested count must be between one and the logit count.
+  """
+  fn top_scores(values: NativeF32Arr, count: Int): Result(List((Int, Float)), String) do
+    let size = NativeArray.length_f32(values)
+    if count <= 0 || count > size do
+      Err("top-k count must be between 1 and " ++ int_to_string(size))
+    else
+      let first = NativeArray.get_f32(values, 0)
+      let values = NativeArray.to_list_f32(values)
+      if !List.all(values, fn value -> !float_is_nan(value) && !float_is_infinite(value)) do
+        Err("ViT logits must be finite")
+      else
+        let indexed = List.enumerate(values)
+        let sorted = List.sort_by(indexed, fn (a, b) ->
+          let (a_id, a_logit) = a
+          let (b_id, b_logit) = b
+          a_logit > b_logit || (a_logit == b_logit && a_id < b_id))
+        let maximum = List.fold_left(values, first, Math.max_float)
+        let total = List.fold_left(values, 0.0, fn (sum, value) -> sum +. Math.exp(value -. maximum))
+        Ok(List.map(List.take(sorted, count), fn entry ->
+          let (id, value) = entry
+          (id, Math.exp(value -. maximum) /. total)))
+      end
+    end
+  end
+
+  doc """Return the top class IDs, ImageNet labels, and probabilities for one image's logits."""
+  fn top_classes(model: Model, values: NativeF32Arr, count: Int): Result(List(RankedClass), String) do
+    if NativeArray.length_f32(values) != class_count do
+      Err("ViT expects 1000 class logits")
+    else
+      let? scores = top_scores(values, count)
+      match model do
+        Loaded(weights) ->
+          Result.collect(List.map(scores, fn entry ->
+            let (id, score) = entry
+            match Map.get(weights.labels, id, Map.int_cmp) do
+              Some(label) -> Ok({ id: id, label: label, score: score })
+              None -> Err("missing ViT class label for ID " ++ int_to_string(id))
+            end))
+      end
+    end
+  end
+end

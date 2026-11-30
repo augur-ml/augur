@@ -5,15 +5,17 @@ mod HuggingFace do
   needs IO.Foreign
   needs IO.Foreign.Blocking
   needs IO.Process
+  import Chronos2
   import Decoder
   import DistilBert
   import HfCatalog
   import MiniLm
   import Reranker
+  import Vit
 
   type Options = { cache_dir: String, offline: Bool, variant: Option(String) }
   type Model = Embedder(MiniLm.Model) | Classifier(DistilBert.Model)
-    | PassageReranker(Reranker.Model) | TextGenerator(Decoder.Model)
+    | ImageClassifier(Vit.Model) | PassageReranker(Reranker.Model) | TextGenerator(Decoder.Model) | Forecaster(Chronos2.ChronosModel)
 
   pfn process_result(result: Process.ProcessResult, command: String): Result(String, String) do
     if Process.exit_code(result) == 0 do
@@ -157,6 +159,8 @@ mod HuggingFace do
       HfCatalog.E5Encoder -> Result.map(MiniLm.load_e5(directory), fn model -> Embedder(model))
       HfCatalog.DistilBertClassifier -> Result.map(DistilBert.load(directory), fn model -> Classifier(model))
       HfCatalog.CrossEncoder -> Result.map(Reranker.load(directory), fn model -> PassageReranker(model))
+      HfCatalog.VitImageClassifier -> Result.map(Vit.load(directory), fn model -> ImageClassifier(model))
+      HfCatalog.ChronosForecaster -> Result.map(Chronos2.load(directory), fn model -> Forecaster(model))
       HfCatalog.Qwen3Decoder -> Result.map(Decoder.load(Decoder.Qwen3, directory), fn model -> TextGenerator(model))
       HfCatalog.Qwen25Decoder -> Result.map(Decoder.load(Decoder.Qwen25, directory), fn model -> TextGenerator(model))
       HfCatalog.SmolLm2Decoder -> Result.map(Decoder.load(Decoder.SmolLM2, directory), fn model -> TextGenerator(model))

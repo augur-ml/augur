@@ -1,0 +1,49 @@
+mod ChronosMetal do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Chronos2
+
+  resource MetalEncoder
+
+  extern "forecast_metal" : Cap(Ffi) do
+    blocking fn create_native(weights: List(NativeF32Arr)): Result(MetalEncoder, String) =
+      "march_forecast_metal_create"
+    blocking fn encode_native(model: MetalEncoder, hidden: List(NativeF32Arr), masks: List(NativeF32Arr),
+                               series: Int, tokens: Int, future: Int): Result(List(NativeF32Arr), String) =
+      "march_forecast_metal_encode"
+    fn time_ms(): Float = "march_forecast_metal_clock_ms"
+  end
+
+  pfn attention(weights: Chronos2.ChronosAttentionParameters): List(NativeF32Arr) do
+    [weights.scale, weights.query, weights.key, weights.value, weights.output]
+  end
+
+  doc """Upload FP32 Chronos encoder weights once for the Metal graph."""
+  fn create(model: Chronos2.ChronosModel): Result(MetalEncoder, String) do
+    let layers = List.map(Chronos2.encoder_parameters(model), fn layer ->
+      List.concat([
+        attention(layer.temporal), attention(layer.across), [layer.ff_scale, layer.expand, layer.project]
+      ]))
+    create_native(List.concat(layers))
+  end
+
+  doc """Encode independent requests with a common shape in one Metal graph."""
+  fn encode(model: MetalEncoder, batch: List(Chronos2.ChronosPrepared)): Result(List(NativeF32Arr), String) do
+    let inputs = List.map(batch, Chronos2.encoder_input)
+    match inputs do
+      Nil -> Err("Metal needs a nonempty batch")
+      Cons(first, _) ->
+        if List.length(inputs) <= 32 && List.all(inputs, fn input ->
+            input.series == first.series && input.tokens == first.tokens && input.future_patches == first.future_patches) do
+          encode_native(model, List.map(inputs, fn input -> input.hidden),
+            List.map(inputs, fn input -> input.visible), first.series, first.tokens, first.future_patches)
+        else Err("Metal needs at most 32 requests with matching encoder shapes") end
+    end
+  end
+
+  fn clock_ms(): Float do
+    time_ms()
+  end
+end

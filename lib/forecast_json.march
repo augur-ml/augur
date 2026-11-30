@@ -1,0 +1,15 @@
+mod ForecastJson do
+  fn render(value: JsonValue): String do
+    match value do
+      Number(_) ->
+        -- A rounded float can print as "50.", which JSON requires us to write as "50.0".
+        let rendered = Json.to_string(value)
+        if String.ends_with(rendered, ".") do rendered ++ "0" else rendered end
+      Array(items) -> "[" ++ String.join(List.map(items, render), ",") ++ "]"
+      Object(fields) -> "{" ++ String.join(List.map(fields, fn entry ->
+        let (key, item) = entry
+        Json.to_string(Json.encode_string(key)) ++ ":" ++ render(item)), ",") ++ "}"
+      _ -> Json.to_string(value)
+    end
+  end
+end

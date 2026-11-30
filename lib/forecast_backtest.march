@@ -1,0 +1,231 @@
+mod ForecastBacktest do
+  import Forecast
+
+  type Method = LastValue | SeasonalNaive(Int) | ExponentialSmoothing(Float) | Additive
+  type Options = {horizon: Int, max_origins: Int, stride: Int, minimum_history: Int}
+  type Score = {scored: Int, mae: Option(Float)}
+  type LeadScore = {lead: Int, score: Score}
+  type Interval = {lower: Float, upper: Float, samples: Int}
+  type Point = {day: Int, value: Float, interval: Option(Interval)}
+  type IntervalCheck = {scored: Int, covered: Int, mean_width: Option(Float)}
+  type ModelReport = {
+    method: Method, score: Score, by_lead: List(LeadScore),
+    forecast: List(Point), interval_check: IntervalCheck
+  }
+  type Report = {cutoffs: List(Int), models: List(ModelReport)}
+
+  ptype Window = {cutoff: Int, history: List(Forecast.Observation), targets: List(Forecast.Observation)}
+  ptype ForecastResidual = {lead: Int, day: Int, amount: Float}
+  ptype Fold = {cutoff: Int, errors: List(ForecastResidual)}
+  ptype Calibration = {radius: Float, samples: Int}
+
+  doc """Use a 14-day horizon and up to twelve non-overlapping 14-day test windows."""
+  fn default_options(): Options do
+    {horizon: 14, max_origins: 12, stride: 14, minimum_history: 28}
+  end
+
+  pfn finite(value: Float): Bool do
+    !float_is_infinite(value) && !float_is_nan(value)
+  end
+
+  pfn validate_method(method: Method): Result(Unit, String) do
+    match method do
+      SeasonalNaive(period) when period <= 0 -> Err("Seasonal period must be positive")
+      ExponentialSmoothing(alpha) when !finite(alpha) || alpha <= 0.0 || alpha > 1.0 ->
+        Err("Smoothing alpha must be finite and in (0, 1]")
+      _ -> Ok(())
+    end
+  end
+
+  pfn phase(day: Int, period: Int): Int do
+    let remainder = day % period
+    if remainder < 0 do remainder + period else remainder end
+  end
+
+  doc """Apply a baseline to ordered history expressed in fixed grid indices."""
+  fn predict_fixed(method: Method, history: List(Forecast.Observation), days: List(Int),
+                   step_seconds: Int): Result(List(Float), String) do
+    let? _ = validate_method(method)
+    match (history, List.reverse(history)) do
+      (Cons(first, rest), Cons(last, _)) ->
+        match method do
+          LastValue -> Ok(List.map(days, fn _ -> last.value))
+          SeasonalNaive(period) ->
+            let phases = List.fold_left(history, Map.empty(), fn (acc, row) ->
+              Map.insert(acc, phase(row.day, period), row.value, Map.int_cmp))
+            Ok(List.map(days, fn day ->
+              Option.unwrap_or(Map.get(phases, phase(day, period), Map.int_cmp), last.value)))
+          ExponentialSmoothing(alpha) ->
+            let level = List.fold_left(rest, first.value, fn (previous, row) ->
+              alpha *. row.value +. (1.0 -. alpha) *. previous)
+            if finite(level) do Ok(List.map(days, fn _ -> level))
+            else Err("Exponential smoothing exceeds the finite range") end
+          Additive ->
+            let? model = Forecast.fit_fixed(history, Forecast.default_options(), step_seconds)
+            Result.map(Forecast.predict(model, days), fn rows -> List.map(rows, fn row -> row.value))
+        end
+      _ -> Err("Forecast needs observations")
+    end
+  end
+
+  pfn collect_windows(rows: List(Forecast.Observation), first: Int, cutoff: Int, remaining: Int,
+                      options: Options, found: List(Window)): List(Window) do
+    if cutoff < first do
+      found
+    else
+      let (history, after) = List.partition(rows, fn row -> row.day <= cutoff)
+      if List.length(history) < options.minimum_history do
+        found
+      else
+        let targets = List.take_while(after, fn row -> row.day <= cutoff + options.horizon)
+        let (steps, left, windows) = match targets do
+          Nil ->
+            -- Jump to the first grid cutoff before the latest remaining observation.
+            let previous = List.fold_left(history, first, fn (_, row) -> row.day)
+            ((cutoff - previous) / options.stride + 1, remaining, found)
+          _ -> (1, remaining - 1, Cons({cutoff: cutoff, history: history, targets: targets}, found))
+        end
+        if left == 0 || steps > (cutoff - first) / options.stride do
+          windows
+        else
+          collect_windows(rows, first, cutoff - steps * options.stride, left, options, windows)
+        end
+      end
+    end
+  end
+
+  pfn measure(window: Window, method: Method): Result(Fold, String) do
+    let? predicted = predict_fixed(method, window.history, List.map(window.targets, fn row -> row.day), 86400)
+    let errors: List(ForecastResidual) = List.zip_with(window.targets, predicted, fn (row, value) ->
+      {lead: row.day - window.cutoff, day: row.day, amount: Math.abs(row.value -. value)})
+    if List.all(errors, fn error -> finite(error.amount)) do
+      Ok({cutoff: window.cutoff, errors: errors})
+    else
+      Err("A backtest error exceeds the finite range at cutoff " ++ int_to_string(window.cutoff))
+    end
+  end
+
+  pfn score(samples: List(Float)): Score do
+    let count = List.length(samples)
+    if count == 0 do
+      {scored: 0, mae: None}
+    else
+      let maximum = List.fold_left(samples, 0.0, Math.max_float)
+      let average = if maximum == 0.0 do
+        0.0
+      else
+        let total = List.fold_left(samples, 0.0, fn (sum, x) -> sum +. x /. maximum)
+        (total /. int_to_float(count)) *. maximum
+      end
+      {scored: count, mae: Some(average)}
+    end
+  end
+
+  pfn errors_by_lead(errors: List(ForecastResidual)): Map(Int, List(Float)) do
+    List.fold_left(errors, Map.empty(), fn (groups, row) ->
+      let current = Option.unwrap_or(Map.get(groups, row.lead, Map.int_cmp), [])
+      Map.insert(groups, row.lead, Cons(row.amount, current), Map.int_cmp))
+  end
+
+  pfn calibration(samples: List(Float)): Option(Calibration) do
+    let count = List.length(samples)
+    -- The adjusted rank is ceil(0.8 * (n + 1)). With too few errors it lies outside the sample.
+    let rank = (4 * (count + 1) + 4) / 5
+    if rank > count do
+      None
+    else
+      let sorted = List.sort_by(samples, fn (a, b) -> a < b)
+      Option.map(List.nth_opt(sorted, rank - 1), fn radius -> {radius: radius, samples: count})
+    end
+  end
+
+  pfn bands(groups: Map(Int, List(Float))): Map(Int, Calibration) do
+    Map.from_list_int(List.filter_map(Map.to_list(groups), fn entry ->
+      let (lead, samples) = entry
+      Option.map(calibration(samples), fn band -> (lead, band))))
+  end
+
+  pfn check_intervals(folds: List(Fold)): Result(IntervalCheck, String) do
+    match List.reverse(folds) do
+      Nil -> Ok({scored: 0, covered: 0, mean_width: None})
+      Cons(newest, earlier) ->
+        -- An overlapping earlier window may have targets later than this cutoff.
+        let past = List.filter(List.concat(List.map(earlier, fn fold -> fold.errors)),
+          fn row -> row.day <= newest.cutoff)
+        let available = bands(errors_by_lead(past))
+        let checks = List.filter_map(newest.errors, fn row ->
+          Option.map(Map.get(available, row.lead, Map.int_cmp),
+            fn band -> (row.amount <= band.radius, band.radius)))
+        let radii = score(List.map(checks, Tuple.second))
+        let hits = List.length(List.filter(checks, Tuple.first))
+        match Option.map(radii.mae, fn radius -> 2.0 *. radius) do
+          Some(width) when !finite(width) -> Err("Mean interval width exceeds the finite range")
+          mean_width -> Ok({scored: radii.scored, covered: hits, mean_width: mean_width})
+        end
+    end
+  end
+
+  pfn point(day: Int, value: Float, band: Option(Calibration)): Result(Point, String) do
+    match band do
+      None -> Ok({day: day, value: value, interval: None})
+      Some(entry) ->
+        let low = value -. entry.radius
+        let high = value +. entry.radius
+        if finite(low) && finite(high) do
+          Ok({day: day, value: value, interval: Some({lower: low, upper: high, samples: entry.samples})})
+        else
+          Err("A forecast interval exceeds the finite range on day " ++ int_to_string(day))
+        end
+    end
+  end
+
+  pfn evaluate_method(method: Method, history: List(Forecast.Observation), test_windows: List(Window),
+                       last: Int, horizon: Int): Result(ModelReport, String) do
+    let? folds = Result.collect(List.map(test_windows, fn window -> measure(window, method)))
+    let errors = List.concat(List.map(folds, fn fold -> fold.errors))
+    let groups = errors_by_lead(errors)
+    let available = bands(groups)
+    let total = score(List.map(errors, fn entry -> entry.amount))
+    let by_lead = List.map(List.range(1, horizon + 1), fn lead ->
+      let metrics = score(Option.unwrap_or(Map.get(groups, lead, Map.int_cmp), []))
+      {lead: lead, score: metrics})
+    let? interval_check = check_intervals(folds)
+    let days = List.range(last + 1, last + horizon + 1)
+    let? predictions = predict_fixed(method, history, days, 86400)
+    let? forecast = Result.collect(List.zip_with(days, predictions, fn (day, value) ->
+      point(day, value, Map.get(available, day - last, Map.int_cmp))))
+    Ok({method: method, score: total, by_lead: by_lead, forecast: forecast, interval_check: interval_check})
+  end
+
+  doc """
+  Compare daily forecasts at chronological cutoffs and forecast beyond the last observation.
+  Missing target days are skipped. Seasonal naïve uses the most recent observation
+  for a calendar phase, falling back to the last value for an unseen phase.
+  Exponential smoothing updates on observations. Additive uses Forecast.default_options.
+  Bands use per-lead backtest errors at a nominal 80% level where enough errors are
+  available. Interval checks hold out the newest usable window.
+  """
+  fn evaluate(observations: List(Forecast.Observation), methods: List(Method), options: Options): Result(Report, String) do
+    if options.horizon <= 0 || options.max_origins <= 0 || options.stride <= 0 || options.minimum_history < 2 do
+      Err("Horizon, origins, and stride must be positive, with at least two training observations per window")
+    else if List.is_empty(methods) do
+      Err("At least one forecast method is required")
+    else
+      let? _ = Result.collect(List.map(methods, validate_method))
+      let? history = Forecast.ordered_observations(observations)
+      match (history, List.reverse(history)) do
+        (Cons(first, _), Cons(last, _)) ->
+          if options.horizon > 2932896 - last.day do
+            Err("Requested forecast extends beyond Gregorian year 9999")
+          else
+            let test_windows = collect_windows(history, first.day, last.day - options.horizon,
+              options.max_origins, options, [])
+            let? models = Result.collect(List.map(methods, fn method ->
+              evaluate_method(method, history, test_windows, last.day, options.horizon)))
+            Ok({cutoffs: List.map(test_windows, fn window -> window.cutoff), models: models})
+          end
+        _ -> Err("Forecast needs observations")
+      end
+    end end
+  end
+end

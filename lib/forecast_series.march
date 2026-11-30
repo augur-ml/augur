@@ -1,0 +1,172 @@
+mod ForecastSeries do
+  type SeriesObservation = {at: Int, available_at: Int, value: Float}
+  type CovariateVintage = {name: String, at: Int, issued_at: Int, value: Float}
+  type ForecastOrigin = {cutoff: Int, start: Int}
+  type ForecastCovariate = {name: String, past: List(Float), future: List(Float)}
+  type ForecastWindow = {
+    origin: ForecastOrigin, step_seconds: Int, history: List(Float),
+    gap: Int, horizon: Int, covariates: List(ForecastCovariate)
+  }
+  type ForecastFrame = {request: ForecastWindow, targets: List(SeriesObservation)}
+
+  ptype VintageIndex = {
+    points: Map(Int, List(CovariateVintage))
+  }
+  opaque type ForecastDataset = SeriesGrid(
+    Int, Int, Map(Int, SeriesObservation), Map(String, VintageIndex)
+  )
+
+  let first_time = -62135596800
+  let last_time = 253402300799
+  let max_history_steps = 8192
+
+  fn finite(value: Float): Bool do
+    !float_is_nan(value) && !float_is_infinite(value)
+  end
+
+  pfn valid_time(at: Int): Bool do
+    at >= first_time && at <= last_time
+  end
+
+  pfn aligned(at: Int, anchor: Int, step: Int): Bool do
+    valid_time(at) && (at - anchor) % step == 0
+  end
+
+  pfn index_observations(rows: List(SeriesObservation), anchor: Int, step: Int,
+                         index: Map(Int, SeriesObservation)): Result(Map(Int, SeriesObservation), String) do
+    match rows do
+      Nil -> Ok(index)
+      Cons(row, rest) ->
+        if !aligned(row.at, anchor, step) || !valid_time(row.available_at) ||
+           row.available_at < row.at || !finite(row.value) do
+          Err("Observation needs an aligned timestamp, finite value, and availability at or after that timestamp")
+        else if Map.contains_key(index, row.at, Map.int_cmp) do
+          Err("Duplicate observation at " ++ int_to_string(row.at))
+        else
+          index_observations(rest, anchor, step, Map.insert(index, row.at, row, Map.int_cmp))
+        end end
+    end
+  end
+
+  pfn index_vintages(rows: List(CovariateVintage), anchor: Int, step: Int,
+                     index: Map(String, VintageIndex)): Result(Map(String, VintageIndex), String) do
+    match rows do
+      Nil -> Ok(index)
+      Cons(row, rest) ->
+        if String.is_empty(row.name) || !aligned(row.at, anchor, step) ||
+           !valid_time(row.issued_at) || !finite(row.value) do
+          Err("Covariate needs a name, aligned target timestamp, valid issue timestamp, and finite value")
+        else
+          let named = Option.unwrap_or(Map.get(index, row.name, Map.str_cmp), {points: Map.empty()})
+          let revisions = Option.unwrap_or(Map.get(named.points, row.at, Map.int_cmp), [])
+          match revisions do
+            Cons(previous, _) when previous.issued_at == row.issued_at ->
+              Err("Duplicate covariate vintage for " ++ row.name ++ " at " ++ int_to_string(row.at))
+            _ ->
+              let points = Map.insert(named.points, row.at, Cons(row, revisions), Map.int_cmp)
+              index_vintages(rest, anchor, step, Map.insert(index, row.name, {points: points}, Map.str_cmp))
+          end
+        end
+    end
+  end
+
+  doc """
+  Build a fixed UTC grid from finite observations and named forecast vintages.
+  Timestamps are Unix seconds. Missing observations are represented by omitted rows.
+  Multiple covariate values for the same target time must have distinct issue times.
+  """
+  fn prepare(step_seconds: Int, observations: List(SeriesObservation),
+             covariates: List(CovariateVintage)): Result(ForecastDataset, String) do
+    if step_seconds < 1 || step_seconds > 86400 do
+      Err("Forecast cadence must be 1 to 86400 seconds")
+    else
+      match observations do
+        Nil -> Err("Forecast needs at least one observation")
+        Cons(first, _) ->
+          let anchor = List.fold_left(observations, first.at, fn (oldest, row) -> Math.min_int(oldest, row.at))
+          if !valid_time(anchor) do
+            Err("Forecast timestamps must be Unix seconds in Gregorian years 1 through 9999")
+          else
+            let? indexed = index_observations(observations, anchor, step_seconds, Map.empty())
+            let ordered = List.sort_by(covariates, fn (a, b) -> a.issued_at < b.issued_at)
+            let? vintages = index_vintages(ordered, anchor, step_seconds, Map.empty())
+            Ok(SeriesGrid(step_seconds, anchor, indexed, vintages))
+          end
+      end
+    end
+  end
+
+  doc """An aligned nonnegative gap in steps has the same length in grid seconds."""
+  @[lemma]
+  fn positive_grid_delta(step: {Int | _ >= 1 && _ <= 86400}, gap: {Int | _ >= 0 && _ <= 1024})
+      : {Unit | step * gap >= gap} do
+    ()
+  end
+
+  pfn get_observation(index: Map(Int, SeriesObservation), at: Int): SeriesObservation do
+    Option.unwrap_or(Map.get(index, at, Map.int_cmp), {at: at, available_at: last_time, value: float_nan()})
+  end
+
+  pfn select_value(index: VintageIndex, at: Int, cutoff: Int): Float do
+    match Map.get(index.points, at, Map.int_cmp) do
+      None -> float_nan()
+      Some(versions) ->
+        match List.find(versions, fn row -> row.issued_at <= cutoff) do
+          Some(row) -> row.value
+          None -> float_nan()
+        end
+    end
+  end
+
+  pfn timestamps(start: Int, step: Int, count: Int): List(Int) do
+    List.map(List.range(0, count), fn index -> start + step * index)
+  end
+
+  doc """
+  Make a model input and keep its scoring targets separate. The input history
+  contains grid steps strictly before the cutoff whose values were available by
+  the cutoff. Select the latest covariate vintage issued by the cutoff for each
+  history and future step. NaN internally represents missing values.
+  """
+  fn frame(dataset: ForecastDataset, origin: ForecastOrigin, horizon: Int): Result(ForecastFrame, String) do
+    match dataset do
+      SeriesGrid(step, anchor, observations, vintages) ->
+        if !aligned(origin.cutoff, anchor, step) || !aligned(origin.start, anchor, step) ||
+           origin.cutoff <= anchor || origin.start < origin.cutoff || horizon < 1 || horizon > 1024 do
+          Err("Forecast needs aligned cutoff and start timestamps, history, and a horizon from 1 to 1024")
+        else
+          let gap = (origin.start - origin.cutoff) / step
+          if gap + horizon > 1024 || !valid_time(origin.start + (horizon - 1) * step) do
+            Err("The forecast gap plus horizon must fit within 1024 steps and stay in the supported calendar")
+          else
+            let count = Math.min_int(max_history_steps, (origin.cutoff - anchor) / step)
+            let past = timestamps(origin.cutoff - count * step, step, count)
+            let future = timestamps(origin.cutoff, step, gap + horizon)
+            let history = List.map(past, fn at ->
+              let row = get_observation(observations, at)
+              if row.available_at <= origin.cutoff do row.value else float_nan() end)
+            if !List.any(history, finite) do
+              Err("No observations were available by cutoff " ++ int_to_string(origin.cutoff))
+            else
+              let covariates = List.map(Map.to_list(vintages), fn entry ->
+                let (name, index) = entry
+                {name: name, past: List.map(past, fn at -> select_value(index, at, origin.cutoff)),
+                 future: List.map(future, fn at -> select_value(index, at, origin.cutoff))})
+              let targets = List.map(List.drop(future, gap), fn at -> get_observation(observations, at))
+              Ok({request: {origin: origin, step_seconds: step, gap: gap, horizon: horizon,
+                            history: history, covariates: covariates}, targets: targets})
+            end
+          end
+        end
+    end
+  end
+  doc """Keep known future covariates on delivery steps only."""
+  fn delivery_covariates(frame: ForecastFrame): ForecastFrame do
+    let window = frame.request
+    let covariates = List.map(window.covariates, fn series ->
+      let missing = List.repeat(float_nan(), window.gap)
+      {series with future: List.append(missing, List.drop(series.future, window.gap))})
+    {frame with request: {window with covariates: covariates}}
+  end
+
+end

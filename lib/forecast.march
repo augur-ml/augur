@@ -12,9 +12,10 @@ mod Forecast do
 
   ptype Cycle = WeekCycle | YearCycle
   ptype Basis = Intercept | LinearTime | Changepoint(Int) | Harmonic(Cycle, Int, Bool) | EventDates(Set(Int))
-  ptype TimeScale = { origin: Int, span: Float }
+  ptype TimeScale = { origin: Int, span: Float, step_seconds: Int }
   ptype Components = { trend: Float, weekly: Float, yearly: Float, events: Float }
   ptype TriangularRow = { diagonal: Float, right: List(Float), target: Float }
+  ptype FitHistory = { observations: List(Observation), first: Int, last: Int, scale: Float }
   opaque type Model = FittedForecast(TimeScale, Float, List((Basis, Float)))
 
   doc """
@@ -65,6 +66,21 @@ mod Forecast do
     end
   end
 
+  pfn prepare_history(observations: List(Observation)): Result(FitHistory, String) do
+    let ordered = List.sort_by(observations, fn (a, b) -> a.day < b.day)
+    match ordered do
+      Cons(first, Cons(_, _)) ->
+        let? (last, scale) = history_bounds(ordered, None, 0.0)
+        Ok({observations: ordered, first: first.day, last: last, scale: scale})
+      _ -> Err("Forecast needs at least two observations")
+    end
+  end
+
+  doc """Validate daily observations and return them in ascending day order."""
+  fn ordered_observations(observations: List(Observation)): Result(List(Observation), String) do
+    Result.map(prepare_history(observations), fn history -> history.observations)
+  end
+
   pfn valid_event(entry: ForecastEvent, observed: Set(Int)): Bool do
     entry.name != "" && List.all(entry.days, valid_day) &&
       List.any(entry.days, fn day -> Set.contains(observed, day, Map.int_cmp))
@@ -106,14 +122,21 @@ mod Forecast do
     ])
   end
 
-  pfn seasonal_angle(cycle: Cycle, harmonic: Int, delta: Int): Float do
+  pfn seasonal_angle(cycle: Cycle, harmonic: Int, delta: Int, step_seconds: Int): Float do
     -- Reduce integer ticks before converting to radians. Repeated days in a
     -- cycle need exactly identical rows, even over a long observation span.
-    let (ticks_per_day, period) = match cycle do
-      WeekCycle -> (1, 7)
-      YearCycle -> (4, 1461)
+    let (tick, period) = if step_seconds == 86400 do
+      match cycle do
+        WeekCycle -> (1, 7)
+        YearCycle -> (4, 1461)
+      end
+    else
+      match cycle do
+        WeekCycle -> (step_seconds, 604800)
+        YearCycle -> (step_seconds, 31557600)
+      end
     end
-    let phase = ((delta * ticks_per_day * harmonic) % period + period) % period
+    let phase = ((delta * tick * harmonic) % period + period) % period
     2.0 *. Math.pi() *. int_to_float(phase) /. int_to_float(period)
   end
 
@@ -123,7 +146,7 @@ mod Forecast do
       LinearTime -> int_to_float(day - time_scale.origin) /. time_scale.span
       Changepoint(at) -> Math.max_float(0.0, int_to_float(day - at) /. time_scale.span)
       Harmonic(cycle, harmonic, sine) ->
-        let angle = seasonal_angle(cycle, harmonic, day - time_scale.origin)
+        let angle = seasonal_angle(cycle, harmonic, day - time_scale.origin, time_scale.step_seconds)
         if sine do Math.sin(angle) else Math.cos(angle) end
       EventDates(dates) -> if Set.contains(dates, day, Map.int_cmp) do 1.0 else 0.0 end
     end
@@ -182,33 +205,42 @@ mod Forecast do
   end
 
   doc """
-  Fit an additive model to at least two finite observations on distinct days.
-  Days are UTC days since 1970-01-01, within Gregorian years 1 through 9999.
-  Observations may be unsorted and may have gaps. The fit minimizes squared
-  residuals plus ridge times squared coefficients, with an unpenalized intercept.
+  Fit an additive model on a fixed grid with 1 to 86400 seconds per step.
+  The observation and prediction day fields carry grid indices. Weekly and
+  yearly seasonal terms use elapsed time. Event and changepoint indices use
+  the same grid as observations.
+  """
+  fn fit_fixed(observations: List(Observation), options: Options, step_seconds: Int): Result(Model, String) do
+    if step_seconds < 1 || step_seconds > 86400 do Err("Additive cadence must be 1 to 86400 seconds") else
+      fit_on_grid(observations, options, step_seconds)
+    end
+  end
+
+  pfn fit_on_grid(observations: List(Observation), options: Options, step_seconds: Int): Result(Model, String) do
+    let? history = prepare_history(observations)
+    let? _ = validate_options(options, history.first, history.last, history.observations)
+    let time_scale = { origin: history.first, span: int_to_float(history.last - history.first), step_seconds: step_seconds }
+    let features = bases(options)
+    let columns = design_columns(features, time_scale, history.observations, options.ridge)
+    let values = List.map(history.observations, fn row -> row.value /. history.scale)
+    let regularizer_rows = if options.ridge == 0.0 do [] else List.repeat(0.0, List.length(features)) end
+    let target = NativeArray.from_list_float(List.append(values, regularizer_rows))
+    -- Each observation feature has magnitude at most one. Scale the
+    -- rank threshold by the longest possible observation column norm
+    -- and allow for roundoff across the dot products.
+    let rows = int_to_float(NativeArray.length_float(target))
+    let tolerance = Math.max_float(0.000000000001, 0.000000000000001 *. rows) *. Math.sqrt(rows)
+    let? triangular = triangularize(columns, target, tolerance, [])
+    let? coefficients = back_substitute(triangular, [])
+    Ok(FittedForecast(time_scale, history.scale, List.zip(features, coefficients)))
+  end
+
+  doc """
+  Fit an additive model to at least two finite observations on distinct UTC
+  epoch days. The fit supports gaps, unsorted rows, and ridge regularization.
   """
   fn fit(observations: List(Observation), options: Options): Result(Model, String) do
-    let ordered = List.sort_by(observations, fn (a, b) -> a.day < b.day)
-    match ordered do
-      Cons(first, Cons(_, _)) ->
-        let? (last, scale) = history_bounds(ordered, None, 0.0)
-        let? _ = validate_options(options, first.day, last, ordered)
-        let time_scale = { origin: first.day, span: int_to_float(last - first.day) }
-        let features = bases(options)
-        let columns = design_columns(features, time_scale, ordered, options.ridge)
-        let values = List.map(ordered, fn row -> row.value /. scale)
-        let regularizer_rows = if options.ridge == 0.0 do [] else List.repeat(0.0, List.length(features)) end
-        let target = NativeArray.from_list_float(List.append(values, regularizer_rows))
-        -- Each observation feature has magnitude at most one. Scale the
-        -- rank threshold by the longest possible observation column norm
-        -- and allow for roundoff across the dot products.
-        let rows = int_to_float(NativeArray.length_float(target))
-        let tolerance = Math.max_float(0.000000000001, 0.000000000000001 *. rows) *. Math.sqrt(rows)
-        let? triangular = triangularize(columns, target, tolerance, [])
-        let? coefficients = back_substitute(triangular, [])
-        Ok(FittedForecast(time_scale, scale, List.zip(features, coefficients)))
-      _ -> Err("Forecast needs at least two observations")
-    end
+    fit_on_grid(observations, options, 86400)
   end
 
   pfn add_term(components: Components, entry: (Basis, Float), time_scale: TimeScale, day: Int): Components do

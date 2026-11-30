@@ -29,15 +29,17 @@ mod ForecastTest do
     if List.member([100, 400, 650, 805], day) do 9.0 else 0.0 end
   end
 
-  pfn line_only(): Forecast.Options do
-    { changepoints: [], weekly_order: 0, yearly_order: 0, ridge: 0.0, events: [] }
+  pfn line_only() do
+    let defaults = Forecast.default_options()
+    { defaults with weekly_order: 0, ridge: 0.0 }
   end
 
   test "recovers an additive forecast from unsorted observations with missing days" do
     let days = List.filter(List.range(0, 800), fn day -> day % 9 != 0)
     let observations = List.map(List.reverse(days), fn day ->
       { day: day, value: trend(day) +. week(day) +. year(day) +. event(day) })
-    let options = { changepoints: [320], weekly_order: 1, yearly_order: 1, ridge: 0.0,
+    let defaults = Forecast.default_options()
+    let options = { defaults with changepoints: [320], weekly_order: 1, yearly_order: 1, ridge: 0.0,
                     events: [{ name: "release day", days: [100, 400, 650, 805] }] }
     let model = unwrap(Forecast.fit(observations, options))
     let output = unwrap(Forecast.predict(model, [811, 805, 811]))

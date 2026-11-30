@@ -1,0 +1,52 @@
+mod VitTest do
+  needs IO.FileRead
+  needs IO.Foreign
+  import Vit
+
+  pfn expect_ok(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(error) -> panic(error)
+    end
+  end
+
+  test "ViT preprocesses interleaved RGB as normalized channel planes" do
+    let image = {
+      width: 1, height: 1, pixels: NativeArray.from_list_u8([0, 128, 255])
+    }
+    let planes = expect_ok(Vit.preprocess(image))
+    assert NativeArray.length_f32(planes) == 3 * 224 * 224
+    assert NativeArray.get_f32(planes, 0) == -1.0
+    assert NativeArray.get_f32(planes, 224 * 224 - 1) == -1.0
+    assert NativeArray.get_f32(planes, 224 * 224) == 0.003921627998352051
+    assert NativeArray.get_f32(planes, 2 * 224 * 224) == 1.0
+    assert NativeArray.get_f32(planes, 3 * 224 * 224 - 1) == 1.0
+    assert Result.is_err(Vit.preprocess({ width: 2, height: 1, pixels: image.pixels }))
+  end
+
+  test "ViT patch rows put channels first within each spatial patch" do
+    let plane = 224 * 224
+    let pixels = NativeArray.make_f32(3 * plane, 0.0)
+    let pixels = NativeArray.set_f32(pixels, 0, 1.0)
+    let pixels = NativeArray.set_f32(pixels, 224, 2.0)
+    let pixels = NativeArray.set_f32(pixels, plane, 3.0)
+    let pixels = NativeArray.set_f32(pixels, 2 * plane, 4.0)
+    let pixels = NativeArray.set_f32(pixels, 16, 5.0)
+    let pixels = NativeArray.set_f32(pixels, 16 * 224, 6.0)
+    let rows = expect_ok(Vit.patch_rows(pixels))
+    let selected = List.map([0, 16, 256, 512, 768, 14 * 768], fn i -> NativeArray.get_f32(rows, i))
+    assert NativeArray.length_f32(rows) == 196 * 768
+    assert selected == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert Result.is_err(Vit.patch_rows(NativeArray.make_f32(1, 0.0)))
+  end
+
+  test "ViT scores use all logits in the softmax and break ties by lower class ID" do
+    let logits = NativeArray.from_list_f32([10000.0, 9999.0, 10000.0, -10000.0])
+    let scores = expect_ok(Vit.top_scores(logits, 2))
+    assert List.map(scores, Tuple.first) == [0, 2]
+    assert List.all(scores, fn entry -> Math.abs(Tuple.second(entry) -. 0.422318798) < 0.0000001)
+    assert Result.is_err(Vit.top_scores(logits, 0))
+    assert Result.is_err(Vit.top_scores(logits, 5))
+    assert Result.is_err(Vit.top_scores(NativeArray.from_list_f32([Math.log(0.0), 0.0]), 1))
+  end
+end

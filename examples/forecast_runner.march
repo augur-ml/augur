@@ -1,0 +1,300 @@
+mod ForecastRunner do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.FileWrite
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import ForecastJson
+  import ForecastModels
+  import ForecastReplay
+  import ForecastSeries
+  import HuggingFace
+
+  let chronos_id = "autogluon/chronos-2-small"
+  let default_cache = ".models/hf"
+
+  ptype ForecastPlan = {
+    evaluation: List(ForecastSeries.ForecastFrame),
+    training: List(ForecastSeries.ForecastFrame), models: List(String), season: Int, horizon: Int
+  }
+  ptype TimedForecast = {
+    forecast: List(ForecastReplay.ReplayPrediction), cpu_ms: Float, elapsed_ms: Int
+  }
+  extern "march_ml" : Cap(Ffi) do
+    fn cpu_ms_native(): Float = "march_ml_forecast_cpu_ms"
+  end
+
+  pfn read_json(path: String): Result(JsonValue, String) do
+    let? contents = Result.map_err(File.read(path), Authority.describe)
+    let? text = Result.map_err(contents, fn _ -> "Could not read forecast request " ++ path)
+    Json.parse(text)
+  end
+
+  pfn integer(value: JsonValue, name: String): Result(Int, String) do
+    match value do
+      Json.Number(x) when x >= -62135596800.0 && x <= 253402300799.0 && x == int_to_float(float_floor(x)) ->
+        Ok(float_to_int(x))
+      _ -> Err(name ++ " needs an integer in the supported range")
+    end
+  end
+
+  pfn int_field(value: JsonValue, name: String): Result(Int, String) do
+    match Json.get(value, name) do
+      Some(field) -> integer(field, name)
+      None -> Err("Missing " ++ name)
+    end
+  end
+
+  pfn number_field(value: JsonValue, name: String): Result(Float, String) do
+    match Json.get(value, name) do
+      Some(Json.Number(x)) when ForecastSeries.finite(x) -> Ok(x)
+      _ -> Err(name ++ " needs a finite number")
+    end
+  end
+
+  pfn string_value(value: JsonValue): Result(String, String) do
+    match value do
+      Json.Str(name) when name != "" -> Ok(name)
+      _ -> Err("Expected a nonempty string")
+    end
+  end
+
+  pfn array_field(value: JsonValue, name: String, required: Bool): Result(List(JsonValue), String) do
+    match Json.get(value, name) do
+      Some(Json.Array(items)) -> Ok(items)
+      None when !required -> Ok([])
+      _ -> Err(name ++ " needs an array")
+    end
+  end
+
+  pfn observation(value: JsonValue): Result(ForecastSeries.SeriesObservation, String) do
+    let? at = int_field(value, "at")
+    let? amount = number_field(value, "value")
+    let? available_at = match Json.get(value, "available_at") do
+      None -> Ok(at)
+      Some(field) -> integer(field, "available_at")
+    end
+    Ok({at: at, available_at: available_at, value: amount})
+  end
+
+  pfn vintage(value: JsonValue): Result(ForecastSeries.CovariateVintage, String) do
+    let? name = match Json.get(value, "name") do
+      None -> Err("Covariate is missing its name")
+      Some(field) -> string_value(field)
+    end
+    let? at = int_field(value, "at")
+    let? issued_at = int_field(value, "issued_at")
+    let? amount = number_field(value, "value")
+    Ok({name: name, at: at, issued_at: issued_at, value: amount})
+  end
+
+  pfn origin(value: JsonValue): Result(ForecastSeries.ForecastOrigin, String) do
+    let? cutoff = int_field(value, "cutoff")
+    let? start = match Json.get(value, "start") do
+      None -> Ok(cutoff)
+      Some(field) -> integer(field, "start")
+    end
+    Ok({cutoff: cutoff, start: start})
+  end
+
+  pfn origins(data: JsonValue, name: String, required: Bool): Result(List(ForecastSeries.ForecastOrigin), String) do
+    let? entries = array_field(data, name, required)
+    let? parsed = Result.collect(List.map(entries, origin))
+    let cutoff_set = Set.from_list(List.map(parsed, fn item -> item.cutoff), Map.int_cmp)
+    if (required && List.is_empty(parsed)) || Set.size(cutoff_set) != List.length(parsed) do
+      Err(name ++ " needs distinct cutoffs and at least one evaluation origin")
+    else
+      Ok(List.sort_by(parsed, fn (a, b) -> a.cutoff < b.cutoff))
+    end
+  end
+
+  pfn make_frame(dataset: ForecastSeries.ForecastDataset, origin: ForecastSeries.ForecastOrigin,
+                  horizon: Int, include_gap: Bool): Result(ForecastSeries.ForecastFrame, String) do
+    let? frame = ForecastSeries.frame(dataset, origin, horizon)
+    if include_gap do Ok(frame) else Ok(ForecastSeries.delivery_covariates(frame)) end
+  end
+
+  pfn parse_plan(data: JsonValue): Result(ForecastPlan, String) do
+    let? step = int_field(data, "step_seconds")
+    let? horizon = int_field(data, "horizon")
+    let? include_gap = match Json.get(data, "include_gap_covariates") do
+      None -> Ok(true)
+      Some(Json.Bool(value)) -> Ok(value)
+      _ -> Err("include_gap_covariates needs a boolean")
+    end
+    let? samples = array_field(data, "observations", true)
+    let? vintages = array_field(data, "covariates", false)
+    let? observations = Result.collect(List.map(samples, observation))
+    let? covariates = Result.collect(List.map(vintages, vintage))
+    let? dataset = ForecastSeries.prepare(step, observations, covariates)
+    let? evaluation_origins = origins(data, "origins", true)
+    let? training_origins = origins(data, "training_origins", false)
+    let? names = array_field(data, "models", true)
+    let? models = Result.collect(List.map(names, string_value))
+    let? season = match Json.get(data, "seasonal_period") do
+      None -> if 604800 % step == 0 do Ok(604800 / step) else Ok(0) end
+      Some(field) -> integer(field, "seasonal_period")
+    end
+    match evaluation_origins do
+      Cons(first, _) ->
+        if List.is_empty(models) || Set.size(Set.from_list(models, Map.str_cmp)) != List.length(models) do
+          Err("Supply at least one model with no duplicate names")
+        else if !List.all(training_origins, fn item -> item.cutoff < first.cutoff) do
+          Err("Training origins must precede every evaluation origin")
+        else
+          let? training = Result.collect(List.map(training_origins, fn item -> make_frame(dataset, item, horizon, include_gap)))
+          let? evaluation = Result.collect(List.map(evaluation_origins, fn item -> make_frame(dataset, item, horizon, include_gap)))
+          Ok({evaluation: evaluation, training: training, models: models, season: season, horizon: horizon})
+        end end
+      Nil -> Err("Supply at least one forecast origin")
+    end
+  end
+
+  pfn use_chronos(name: String): Bool do
+    name == "chronos-2-small" || name == "chronos-2-small-with-covariates"
+  end
+
+  pfn load_chronos(models: List(String), cache: String): Result(Option(Chronos2.ChronosModel), String) do
+    if List.any(models, use_chronos) do
+      let? loaded = HuggingFace.load(chronos_id, {cache_dir: cache, offline: false, variant: None})
+      match loaded do
+        HuggingFace.Forecaster(model) -> Ok(Some(model))
+        _ -> Err("Expected the Chronos-2 Small forecaster")
+      end
+    else Ok(None) end
+  end
+
+  pfn adapter(name: String, season: Int, chronos: Option(Chronos2.ChronosModel))
+      : Result(ForecastModels.ForecastAdapter, String) do
+    match name do
+      "last_value" -> Ok(ForecastModels.GridBaseline(ForecastBacktest.LastValue))
+      "seasonal_naive" ->
+        if season > 0 do Ok(ForecastModels.GridBaseline(ForecastBacktest.SeasonalNaive(season)))
+        else Err("Supply a positive seasonal_period in steps for seasonal_naive") end
+      "exponential_smoothing" -> Ok(ForecastModels.GridBaseline(ForecastBacktest.ExponentialSmoothing(0.3)))
+      "additive" -> Ok(ForecastModels.GridBaseline(ForecastBacktest.Additive))
+      "chronos-2-small" | "chronos-2-small-with-covariates" ->
+        match chronos do
+          Some(model) -> Ok(ForecastModels.GridChronos(model, name == "chronos-2-small-with-covariates"))
+          None -> Err("Chronos-2 Small was not loaded")
+        end
+      _ ->
+        if String.starts_with(name, "external:") && String.byte_size(name) > 9 do
+          Ok(ForecastModels.GridExternal(String.slice_bytes(name, 9, String.byte_size(name) - 9)))
+        else if String.starts_with(name, "bias:") && String.byte_size(name) > 5 do
+          Ok(ForecastModels.GridBias(String.slice_bytes(name, 5, String.byte_size(name) - 5)))
+        else Err("Unknown forecast model " ++ name) end end
+    end
+  end
+
+  pfn timed_predict(model: ForecastModels.ForecastAdapter, window: ForecastSeries.ForecastWindow,
+                    earlier: List(ForecastSeries.ForecastFrame)): Result(TimedForecast, String) do
+    let wall_start = System.monotonic_time()
+    let cpu_start = cpu_ms_native()
+    let prediction = ForecastModels.predict(model, window, earlier)
+    let cpu_ms = cpu_ms_native() -. cpu_start
+    let elapsed_ms = System.monotonic_time() - wall_start
+    let? values = prediction
+    Ok({forecast: values, cpu_ms: cpu_ms, elapsed_ms: elapsed_ms})
+  end
+
+  pfn number(value: Float): JsonValue do
+    if ForecastSeries.finite(value) do Json.encode_number(value) else Json.encode_null() end
+  end
+
+  pfn metrics_fields(metrics: ForecastReplay.ReplayMetrics): List((String, JsonValue)) do
+    [("scored", Json.encode_int(metrics.scored)), ("mae", number(metrics.mae)),
+     ("probabilistic_scored", Json.encode_int(metrics.probabilistic_scored)),
+     ("mean_pinball", number(metrics.pinball)), ("coverage_80", number(metrics.coverage)),
+     ("mean_width_80", number(metrics.width))]
+  end
+
+  pfn origin_fields(origin: ForecastSeries.ForecastOrigin): List((String, JsonValue)) do
+    [("cutoff", Json.encode_int(origin.cutoff)), ("start", Json.encode_int(origin.start))]
+  end
+
+  pfn backtest(plan: ForecastPlan, name: String, model: ForecastModels.ForecastAdapter): Result(JsonValue, String) do
+    let? folds = ForecastReplay.run(plan.evaluation, plan.training, fn inputs ->
+      let (window, earlier) = inputs
+      let? timed = timed_predict(model, window, earlier)
+      Ok((timed.forecast, (timed.cpu_ms, timed.elapsed_ms))))
+    let errors = List.concat(List.map(folds, fn fold ->
+      let (_, errors, _) = fold
+      errors))
+    if List.is_empty(errors) do Err("Backtest needs at least one held-out actual") else
+      let by_lead = List.map(List.range(1, plan.horizon + 1), fn lead ->
+        let matches = List.filter(errors, fn row -> row.lead == lead)
+        Json.encode_object(Cons(("lead", Json.encode_int(lead)), metrics_fields(ForecastReplay.summarize(matches)))))
+      let fold_metrics = List.map(folds, fn fold ->
+        let (origin, errors, (cpu_ms, elapsed_ms)) = fold
+        Json.encode_object(List.concat([
+          origin_fields(origin), metrics_fields(ForecastReplay.summarize(errors)),
+          [("cpu_ms", number(cpu_ms)), ("elapsed_ms", Json.encode_int(elapsed_ms))]
+        ])))
+      Ok(Json.encode_object(List.append([
+        ("model", Json.encode_string(name)), ("by_lead", Json.encode_array(by_lead)),
+        ("folds", Json.encode_array(fold_metrics))
+      ], metrics_fields(ForecastReplay.summarize(errors)))))
+    end
+  end
+
+  pfn predict(plan: ForecastPlan, name: String, model: ForecastModels.ForecastAdapter): Result(JsonValue, String) do
+    match plan.evaluation do
+      [frame] ->
+        let training = ForecastReplay.available_training(plan.training, frame.request.origin.cutoff)
+        let? timed = timed_predict(model, frame.request, training)
+        let? _ = ForecastReplay.validate(plan.horizon, timed.forecast)
+        let rows = List.map(List.enumerate(timed.forecast), fn entry ->
+          let (index, point) = entry
+          let at = frame.request.origin.start + index * frame.request.step_seconds
+          let fields = [("at", Json.encode_int(at)), ("point", number(ForecastReplay.point(point)))]
+          match point do
+            ForecastReplay.ForecastQuantiles(low, median, high) ->
+              Json.encode_object(List.append(fields, [("p10", number(low)), ("p50", number(median)), ("p90", number(high))]))
+            ForecastReplay.ForecastValue(_) -> Json.encode_object(fields)
+          end)
+        Ok(Json.encode_object([
+          ("model", Json.encode_string(name)), ("forecast", Json.encode_array(rows)),
+          ("cpu_ms", number(timed.cpu_ms)), ("elapsed_ms", Json.encode_int(timed.elapsed_ms))
+        ]))
+      _ -> Err("Prediction needs exactly one evaluation origin")
+    end
+  end
+
+  pfn run(mode: String, path: String, cache: String): Result(JsonValue, String) do
+    if mode != "backtest" && mode != "predict" do Err("Expected backtest or predict") else
+      let? raw = read_json(path)
+      let? plan = parse_plan(raw)
+      let? chronos = load_chronos(plan.models, cache)
+      let? models = Result.collect(List.map(plan.models, fn name ->
+        let? model = adapter(name, plan.season, chronos)
+        let result = if mode == "backtest" do backtest(plan, name, model) else predict(plan, name, model) end
+        Result.map_err(result, fn message -> name ++ ": " ++ message)))
+      let cutoffs = List.map(plan.evaluation, fn frame -> Json.encode_object(origin_fields(frame.request.origin)))
+      Ok(Json.encode_object([
+        ("mode", Json.encode_string(mode)), ("origins", Json.encode_array(cutoffs)),
+        ("horizon", Json.encode_int(plan.horizon)), ("models", Json.encode_array(models))
+      ]))
+    end
+  end
+
+  pfn respond(text: String): Unit do
+    Authority.must(println("march_ml.forecast result " ++ Json.to_string(Json.encode_string(text))))
+  end
+
+  fn main(): Unit do
+    let outcome = match List.drop(Authority.must(System.argv()), 1) do
+      [mode, path] -> run(mode, path, default_cache)
+      [mode, path, "--cache-dir", cache] -> run(mode, path, cache)
+      _ -> Err("Expected backtest or predict, a request JSON file, and optional --cache-dir")
+    end
+    match outcome do
+      Ok(report) -> respond(ForecastJson.render(report))
+      Err(message) ->
+        respond(message)
+        Authority.must(System.exit(1))
+    end
+  end
+end

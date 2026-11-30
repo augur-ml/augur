@@ -6,17 +6,20 @@ mod HfRunner do
   needs IO.Foreign
   needs IO.Foreign.Blocking
   needs IO.Process
+  import Chronos2
   import Decoder
   import DistilBert
   import HfCatalog
   import HuggingFace
   import MiniLm
   import Reranker
+  import Vit
 
   ptype Args = {
     cache_dir: String, variant: Option(String), fetch_only: Bool, max_tokens: Int,
     input_json: Option(String), positional: List(String)
   }
+  ptype Input = TextInput(List(String)) | ImageInput(NativeF32Arr) | ForecastInput(Chronos2.ChronosRequest)
 
   pfn parse(args: List(String), options: Args): Result(Args, String) do
     match args do
@@ -64,6 +67,23 @@ mod HfRunner do
     ]))
   end
 
+  pfn encode_image_class(prediction: Vit.RankedClass): JsonValue do
+    Json.encode_object([
+      ("id", Json.encode_int(prediction.id)),
+      ("label", Json.encode_string(prediction.label)),
+      ("score", Json.encode_number(prediction.score))
+    ])
+  end
+
+  pfn classify_image(model: Vit.Model, pixels: NativeF32Arr): Result(JsonValue, String) do
+    let? logits = Vit.logits_from_pixels(model, pixels)
+    let? predictions = Vit.top_classes(model, logits, 5)
+    Ok(Json.encode_object([
+      ("logits", Json.encode_array(List.map(NativeArray.to_list_f32(logits), Json.encode_number))),
+      ("predictions", Json.encode_array(List.map(predictions, encode_image_class)))
+    ]))
+  end
+
   pfn encode_passage(row: Reranker.RankedPassage): JsonValue do
     Json.encode_object([
       ("passage", Json.encode_string(row.passage)),
@@ -82,12 +102,13 @@ mod HfRunner do
     ]))
   end
 
-  pfn predict(model: HuggingFace.Model, input: List(String), limit: Int): Result(JsonValue, String) do
+  pfn predict(model: HuggingFace.Model, input: Input, limit: Int): Result(JsonValue, String) do
     match (model, input) do
-      (HuggingFace.Embedder(encoder), Cons(text, Nil)) -> embedding(encoder, text)
-      (HuggingFace.Classifier(classifier), Cons(text, Nil)) -> classify(classifier, text)
-      (HuggingFace.TextGenerator(decoder), Cons(prompt, Nil)) -> generate(decoder, prompt, limit)
-      (HuggingFace.PassageReranker(reranker), Cons(query, Cons(first, rest))) ->
+      (HuggingFace.Embedder(encoder), TextInput(Cons(text, Nil))) -> embedding(encoder, text)
+      (HuggingFace.Classifier(classifier), TextInput(Cons(text, Nil))) -> classify(classifier, text)
+      (HuggingFace.ImageClassifier(classifier), ImageInput(pixels)) -> classify_image(classifier, pixels)
+      (HuggingFace.TextGenerator(decoder), TextInput(Cons(prompt, Nil))) -> generate(decoder, prompt, limit)
+      (HuggingFace.PassageReranker(reranker), TextInput(Cons(query, Cons(first, rest)))) ->
         Result.map(Reranker.rerank(reranker, query, Cons(first, rest)),
                    fn rows -> Json.encode_array(List.map(rows, encode_passage)))
       _ -> Err("The Hugging Face loader returned a model incompatible with the catalog input")
@@ -101,23 +122,79 @@ mod HfRunner do
     end
   end
 
-  pfn read_input(path: String): Result(List(String), String) do
+  pfn read_json(path: String): Result(JsonValue, String) do
     let? read = Result.map_err(File.read(path), Authority.describe)
     let? text = Result.map_err(read, fn _ -> "Could not read Hugging Face input file " ++ path)
-    match Json.parse(text) do
+    Json.parse(text)
+  end
+
+  pfn read_input(path: String): Result(List(String), String) do
+    match read_json(path) do
       Ok(Array(values)) -> Result.collect(List.map(values, input_string))
+      Err(message) -> Err(message)
       _ -> Err("--input-json needs an array of strings")
     end
   end
 
-  pfn check_input(id: String, variant: Option(String), input: List(String)): Result(Unit, String) do
-    let? entry = HfCatalog.find(id, variant)
-    match (entry.loader, input) do
-      (HfCatalog.CrossEncoder, Cons(_, Cons(_, _))) -> Ok(())
-      (HfCatalog.CrossEncoder, _) -> Err("A reranker needs a query and at least one passage")
-      (_, Cons(_, Nil)) -> Ok(())
-      _ -> Err("This Hugging Face model needs exactly one input string")
+  pfn series_field(value: JsonValue, name: String): Result(List(Float), String) do
+    match Json.get(value, name) do
+      Some(Array(entries)) ->
+        Result.collect(List.map(entries, fn item ->
+          match item do
+            Number(number) -> Ok(number)
+            Null -> Ok(float_nan())
+            _ -> Err("Chronos-2 " ++ name ++ " needs numbers or nulls")
+          end))
+      _ -> Err("Chronos-2 needs an array for " ++ name)
     end
+  end
+
+  pfn forecast_covariate(value: JsonValue): Result(Chronos2.Covariate, String) do
+    let? past = series_field(value, "past")
+    let? future = series_field(value, "future")
+    Ok({past: past, future: future})
+  end
+
+  pfn read_forecast(path: String): Result(Input, String) do
+    let? input = read_json(path)
+    let? horizon = match Json.get(input, "horizon") do
+      Some(Number(n)) when n >= 1.0 && n <= 1024.0 && n == int_to_float(float_floor(n)) -> Ok(float_to_int(n))
+      _ -> Err("Chronos-2 horizon must be an integer from 1 to 1024")
+    end
+    let? history = series_field(input, "history")
+    let? covariates = match Json.get(input, "covariates") do
+      None -> Ok([])
+      Some(Array(rows)) -> Result.collect(List.map(rows, forecast_covariate))
+      _ -> Err("Chronos-2 covariates must be an array of past and future series")
+    end
+    Ok(ForecastInput({history: history, horizon: horizon, covariates: covariates}))
+  end
+
+  pfn prepare_input(loader: HfCatalog.Loader, input: List(String), file: Option(String)): Result(Input, String) do
+    match (loader, input, file) do
+      (HfCatalog.ChronosForecaster, Nil, Some(path)) -> read_forecast(path)
+      (HfCatalog.ChronosForecaster, _, _) -> Err("Chronos-2 needs a forecast request via --input-json")
+      _ ->
+        let? supplied = match (input, file) do
+          (_, None) -> Ok(input)
+          (Nil, Some(path)) -> read_input(path)
+          _ -> Err("Supply input arguments or --input-json, one at a time")
+        end
+        match (loader, supplied) do
+          (HfCatalog.CrossEncoder, Cons(_, Cons(_, _))) -> Ok(TextInput(supplied))
+          (HfCatalog.CrossEncoder, _) -> Err("A reranker needs a query and at least one passage")
+          (HfCatalog.VitImageClassifier, Cons(path, Nil)) ->
+            Result.map(Vit.preprocess_path(path), fn pixels -> ImageInput(pixels))
+          (HfCatalog.VitImageClassifier, _) -> Err("ViT needs one image path")
+          (_, Cons(_, Nil)) -> Ok(TextInput(supplied))
+          _ -> Err("This Hugging Face model needs exactly one input string")
+        end
+    end
+  end
+
+  pfn number_text(value: Float): String do
+    let rendered = Json.to_string(Json.encode_number(value))
+    if String.ends_with(rendered, ".") do rendered ++ "0" else rendered end
   end
 
   pfn execute(args: Args): Result(String, String) do
@@ -125,14 +202,17 @@ mod HfRunner do
     match (args.positional, args.fetch_only, args.input_json) do
       (Cons(id, Nil), true, None) -> HuggingFace.prepare(id, options)
       (Cons(id, input), false, file) ->
-        let? supplied = match (input, file) do
-          (_, None) -> Ok(input)
-          (Nil, Some(path)) -> read_input(path)
-          _ -> Err("Supply input arguments or --input-json, one at a time")
-        end
-        let? _ = check_input(id, args.variant, supplied)
+        let? entry = HfCatalog.find(id, args.variant)
+        let? prepared = prepare_input(entry.loader, input, file)
         let? model = HuggingFace.load(id, options)
-        Result.map(predict(model, supplied, args.max_tokens), Json.to_string)
+        match (model, prepared) do
+          (HuggingFace.Forecaster(forecaster), ForecastInput(series)) ->
+            let? forecasts = Chronos2.predict(forecaster, series)
+            let rows = List.map(forecasts, fn row ->
+              "[" ++ String.join(List.map([row.p10, row.p50, row.p90], number_text), ",") ++ "]")
+            Ok("{\"quantiles\":[0.1,0.5,0.9],\"forecast\":[" ++ String.join(rows, ",") ++ "]}")
+          _ -> Result.map(predict(model, prepared, args.max_tokens), Json.to_string)
+        end
       _ -> Err("Supply a model ID and input, or a model ID with --fetch-only. See forge march_ml.hf --help")
     end
   end

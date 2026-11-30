@@ -1,56 +1,16 @@
 mod CmdHf do
   needs IO.Console
   needs IO.Process
+  import CompiledTask
   import HfCatalog
 
-  pfn say(text: String): Unit do
-    Authority.must(println(text))
-  end
-
-  pfn fail(message: String): Unit do
-    Authority.must(IO.warn(message))
-    Authority.must(System.exit(1))
-  end
-
-  pfn show_result(result): Unit do
-    -- Forge includes the native build log in stdout. The runner frames its response.
-    let prefix = "march_ml.hf result "
-    let output = Process.stdout(result)
-    let response = List.find(String.split(output, "\n"), fn line -> String.starts_with(line, prefix))
-    match response do
-      Some(line) ->
-        let start = String.byte_size(prefix)
-        match Json.parse(String.slice_bytes(line, start, String.byte_size(line) - start)) do
-          Ok(Str(message)) ->
-            if Process.exit_code(result) == 0 do say(message) else fail(message) end
-          _ -> fail("Invalid response from the Hugging Face runner")
-        end
-      None ->
-        let build_log = String.trim(output ++ "\n" ++ Process.stderr(result))
-        fail("Hugging Face runner did not return a result\n" ++ build_log)
-    end
-  end
-
-  pfn run_compiled(args: List(String)): Unit do
-    match Authority.must(System.argv()) do
-      Cons(_, Cons(task_path, _)) ->
-        let project = Path.dirname(Path.dirname(task_path))
-        let runner = Path.join_all([project, "examples", "hf_runner.march"])
-        let command = List.append(["run", "--compiled", runner, "--"], args)
-        match Process.run("forge", command) do
-          Err(denied) -> fail(Authority.describe(denied))
-          Ok(Err(error)) -> fail(error)
-          Ok(Ok(result)) -> show_result(result)
-        end
-      _ -> fail("Forge did not supply a path for the march_ml.hf task")
-    end
-  end
-
   pfn usage(): Unit do
-    say("Usage: forge [--offline] march_ml.hf MODEL_ID INPUT [PASSAGE ...] [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
-    say("       forge [--offline] march_ml.hf MODEL_ID --input-json FILE [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
-    say("       forge [--offline] march_ml.hf MODEL_ID --fetch-only [--variant NAME] [--cache-dir DIR]")
-    say("       forge march_ml.hf --list")
+    CompiledTask.say("Usage: forge [--offline] march_ml.hf MODEL_ID INPUT [PASSAGE ...] [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge [--offline] march_ml.hf MODEL_ID --input-json FILE [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge [--offline] march_ml.hf MODEL_ID --fetch-only [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge march_ml.hf --list")
+    CompiledTask.say("ViT takes one local image path as INPUT (JPEG, PNG, WebP, GIF, TIFF, BMP, or HEIC).")
+    CompiledTask.say("Chronos-2 needs --input-json with a history, horizon, and optional covariates.")
   end
 
   fn main(): Unit do
@@ -58,11 +18,11 @@ mod CmdHf do
       None -> usage()
       Some("") -> usage()
       Some("--help") -> usage()
-      Some("--catalog") -> say(HfCatalog.catalog_json())
+      Some("--catalog") -> CompiledTask.say(HfCatalog.catalog_json())
       Some("--list") ->
         let rows = List.map(HfCatalog.entries(), fn entry -> entry.id ++ "  " ++ entry.variant)
-        say(String.join(rows, "\n"))
-      Some(raw) -> run_compiled(String.split(raw, "\n"))
+        CompiledTask.say(String.join(rows, "\n"))
+      Some(raw) -> CompiledTask.run("march_ml.hf", "Hugging Face runner", "hf_runner.march", String.split(raw, "\n"))
     end
   end
 end

@@ -1,0 +1,57 @@
+mod ForecastModels do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Chronos2
+  import ForecastBacktest
+  import ForecastReplay
+  import ForecastSeries
+
+  type ForecastAdapter = GridBaseline(ForecastBacktest.Method)
+    | GridChronos(Chronos2.ChronosModel, Bool) | GridExternal(String) | GridBias(String)
+
+  doc """
+  Run a prepared model on one cutoff. External bias uses only targets that
+  had been published by this cutoff and only earlier forecast origins.
+  """
+  fn predict(model: ForecastAdapter, window: ForecastSeries.ForecastWindow,
+             earlier: List(ForecastSeries.ForecastFrame)): Result(List(ForecastReplay.ReplayPrediction), String) do
+    match model do
+      GridBaseline(method) ->
+        let history = List.filter_map(List.enumerate(window.history), fn pair ->
+          let (index, value) = pair
+          if ForecastSeries.finite(value) do Some({day: index, value: value}) else None end)
+        let start = List.length(window.history) + window.gap
+        let steps = List.range(start, start + window.horizon)
+        let? predictions = ForecastBacktest.predict_fixed(method, history, steps, window.step_seconds)
+        Ok(List.map(predictions, fn value -> ForecastReplay.ForecastValue(value)))
+      GridChronos(chronos, include_covariates) ->
+        let covariates = if include_covariates do
+          List.map(window.covariates, fn series -> {past: series.past, future: series.future})
+        else [] end
+        let? predictions = Chronos2.predict(chronos, {
+          history: window.history, horizon: window.gap + window.horizon, covariates: covariates
+        })
+        Ok(List.map(List.drop(predictions, window.gap), fn row ->
+          ForecastReplay.ForecastQuantiles(row.p10, row.p50, row.p90)))
+      GridExternal(name) ->
+        let? values = require_external(window, name)
+        Ok(List.map(values, fn value -> ForecastReplay.ForecastValue(value)))
+      GridBias(name) ->
+        let? values = require_external(window, name)
+        let correction = ForecastReplay.fit_bias(earlier, name, window.origin.cutoff, window.horizon)
+        let predictions = List.zip_with(values, correction, fn (value, bias) -> value +. bias)
+        if List.all(predictions, ForecastSeries.finite) do
+          Ok(List.map(predictions, fn value -> ForecastReplay.ForecastValue(value)))
+        else Err("Bias-corrected forecast exceeds the finite range") end
+    end
+  end
+
+  pfn require_external(window: ForecastSeries.ForecastWindow, name: String): Result(List(Float), String) do
+    let? values = ForecastReplay.external_values(window, name)
+    if List.length(values) == window.horizon && List.all(values, ForecastSeries.finite) do Ok(values)
+    else Err("External forecast " ++ name ++ " is missing delivery values at cutoff " ++
+             int_to_string(window.origin.cutoff)) end
+  end
+end

@@ -1,0 +1,395 @@
+mod Chronos2 do
+  needs Ffi
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  import Nn
+  import SafeTensors
+  import TensorCpu
+
+  let patch = 16
+  let features = 48
+  let width = 512
+  let ff_width = 2048
+  let layers = 6
+  let max_context = 8192
+  let max_horizon = 1024
+
+  type Covariate = {past: List(Float), future: List(Float)}
+  type ChronosRequest = {history: List(Float), horizon: Int, covariates: List(Covariate)}
+  type Quantiles = {p10: Float, p50: Float, p90: Float}
+
+  ptype ChronosLinear = {weight: TensorCpu.F32Matrix, bias: Option(NativeF32Arr)}
+  ptype ChronosProjection = {expand: ChronosLinear, project: ChronosLinear, residual: ChronosLinear}
+  ptype ChronosAttention = {scale: NativeF32Arr, query: ChronosLinear, key: ChronosLinear, value: ChronosLinear, output: ChronosLinear}
+  ptype ChronosBlock = {temporal: ChronosAttention, across: ChronosAttention, ff_scale: NativeF32Arr, expand: ChronosLinear, project: ChronosLinear}
+  ptype ChronosWeights = {
+    input: ChronosProjection, output: ChronosProjection, blocks: List(ChronosBlock), norm: NativeF32Arr, shared: NativeF32Arr
+  }
+  opaque type ChronosModel = ChronosLoaded(ChronosWeights)
+  ptype ChronosScale = {center: Float, spread: Float}
+  type ChronosEncoderInput = {
+    hidden: NativeF32Arr, visible: NativeF32Arr, series: Int, tokens: Int, future_patches: Int
+  }
+  ptype ChronosPreparedData = {encoded_input: ChronosEncoderInput, scaling: ChronosScale, horizon: Int}
+  opaque type ChronosPrepared = ChronosReady(ChronosPreparedData)
+  type ChronosAttentionParameters = {
+    scale: NativeF32Arr, query: NativeF32Arr, key: NativeF32Arr, value: NativeF32Arr, output: NativeF32Arr
+  }
+  type ChronosLayerParameters = {
+    temporal: ChronosAttentionParameters, across: ChronosAttentionParameters,
+    ff_scale: NativeF32Arr, expand: NativeF32Arr, project: NativeF32Arr
+  }
+
+  extern "march_ml" : Cap(Ffi) do
+    blocking fn attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
+                                 visible: NativeF32Arr, series: Int, across_series: Bool)
+        : Result(NativeF32Arr, String) = "march_ml_forecast_attention"
+  end
+
+  pfn read_linear(archive: SafeTensors.Archive, name: String, input: Int, output: Int,
+                  with_bias: Bool): Result(ChronosLinear, String) do
+    let? stored = SafeTensors.f32(archive, name ++ ".weight", [output, input])
+    let? weight = TensorCpu.from_f32(output, input, stored)
+    let? bias = if with_bias do
+      Result.map(SafeTensors.f32(archive, name ++ ".bias", [output]), fn value -> Some(value))
+    else Ok(None) end
+    Ok({weight: weight, bias: bias})
+  end
+
+  pfn read_projection(archive: SafeTensors.Archive, name: String,
+                       input: Int, output: Int): Result(ChronosProjection, String) do
+    let? expand = read_linear(archive, name ++ ".hidden_layer", input, ff_width, true)
+    let? project = read_linear(archive, name ++ ".output_layer", ff_width, output, true)
+    let? residual = read_linear(archive, name ++ ".residual_layer", input, output, true)
+    Ok({expand: expand, project: project, residual: residual})
+  end
+
+  pfn read_attention(archive: SafeTensors.Archive, name: String): Result(ChronosAttention, String) do
+    let prefix = name ++ ".self_attention."
+    let? scale = SafeTensors.f32(archive, name ++ ".layer_norm.weight", [width])
+    let? query = read_linear(archive, prefix ++ "q", width, width, false)
+    let? key = read_linear(archive, prefix ++ "k", width, width, false)
+    let? value = read_linear(archive, prefix ++ "v", width, width, false)
+    let? output = read_linear(archive, prefix ++ "o", width, width, false)
+    Ok({scale: scale, query: query, key: key, value: value, output: output})
+  end
+
+  pfn read_block(archive: SafeTensors.Archive, i: Int): Result(ChronosBlock, String) do
+    let name = "encoder.block." ++ int_to_string(i) ++ ".layer."
+    let? temporal = read_attention(archive, name ++ "0")
+    let? across = read_attention(archive, name ++ "1")
+    let? ff_scale = SafeTensors.f32(archive, name ++ "2.layer_norm.weight", [width])
+    let? expand = read_linear(archive, name ++ "2.mlp.wi", width, ff_width, false)
+    let? project = read_linear(archive, name ++ "2.mlp.wo", ff_width, width, false)
+    Ok({temporal: temporal, across: across, ff_scale: ff_scale, expand: expand, project: project})
+  end
+
+  pfn fields_match(config: JsonValue, fields: List((String, JsonValue))): Bool do
+    List.all(fields, fn entry ->
+      let (field, expected) = entry
+      match Json.get(config, field) do
+        Some(actual) -> Json.to_string(actual) == Json.to_string(expected)
+        None -> false
+      end)
+  end
+
+  pfn checkpoint_config(path: String): Result(Unit, String) do
+    let? read = Result.map_err(File.read(path), Authority.describe)
+    let? text = Result.map_err(read, fn _ -> "Could not read Chronos-2 " ++ path)
+    let? config = Json.parse(text)
+    let dimensions = fields_match(config, [
+      ("chronos_pipeline_class", Json.Str("Chronos2Pipeline")), ("d_model", Number(512.0)),
+      ("d_ff", Number(2048.0)), ("d_kv", Number(64.0)), ("num_heads", Number(8.0)),
+      ("num_layers", Number(6.0)), ("dense_act_fn", Json.Str("relu")), ("is_gated_act", Json.Bool(false)),
+      ("layer_norm_epsilon", Number(0.000001)), ("rope_theta", Number(10000.0)), ("reg_token_id", Number(1.0))
+    ])
+    match Json.get(config, "chronos_config") do
+      Some(settings) when dimensions ->
+        if fields_match(settings, [
+          ("context_length", Number(8192.0)), ("time_encoding_scale", Number(8192.0)),
+          ("input_patch_size", Number(16.0)), ("input_patch_stride", Number(16.0)),
+          ("output_patch_size", Number(16.0)), ("max_output_patches", Number(64.0)),
+          ("use_arcsinh", Json.Bool(true)), ("use_reg_token", Json.Bool(true)),
+          ("quantiles", Json.encode_array(List.map(
+            [0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 0.99], Json.encode_number)))
+        ]) do Ok(()) else Err("Unsupported Chronos-2 Small forecasting configuration") end
+      _ -> Err("Unsupported Chronos-2 Small checkpoint configuration")
+    end
+  end
+
+  doc """Load a local Chronos-2 Small FP32 SafeTensors snapshot."""
+  fn load(directory: String): Result(ChronosModel, String) do
+    let? _ = checkpoint_config(Path.join(directory, "config.json"))
+    let? archive = SafeTensors.load(Path.join(directory, "model.safetensors"))
+    let? input = read_projection(archive, "input_patch_embedding", features, width)
+    let? output = read_projection(archive, "output_patch_embedding", width, 208)
+    let? shared = SafeTensors.f32(archive, "shared.weight", [2, width])
+    let? norm = SafeTensors.f32(archive, "encoder.final_layer_norm.weight", [width])
+    let? blocks = Result.collect(List.map(List.range(0, layers), fn i -> read_block(archive, i)))
+    Ok(ChronosLoaded({input: input, output: output, shared: shared, norm: norm, blocks: blocks}))
+  end
+
+  pfn project(x: TensorCpu.F32Matrix, layer: ChronosLinear): Result(TensorCpu.F32Matrix, String) do
+    Nn.linear_forward(x, layer.weight, layer.bias)
+  end
+
+  pfn relu(x: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    let positive = NativeArray.map_f32(TensorCpu.data_f32(x), fn v -> if v < 0.0 do 0.0 else v end)
+    TensorCpu.from_f32(rows, cols, positive)
+  end
+
+  pfn add(x: TensorCpu.F32Matrix, y: TensorCpu.F32Matrix): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    let data = NativeArray.map2_f32(TensorCpu.data_f32(x), TensorCpu.data_f32(y), fn (a, b) -> a +. b)
+    TensorCpu.from_f32(rows, cols, data)
+  end
+
+  pfn projected(x: TensorCpu.F32Matrix, block: ChronosProjection): Result(TensorCpu.F32Matrix, String) do
+    let? expanded = project(x, block.expand)
+    let? activated = relu(expanded)
+    let? projected = project(activated, block.project)
+    let? residual = project(x, block.residual)
+    add(projected, residual)
+  end
+
+  pfn normalized(x: TensorCpu.F32Matrix, scale: NativeF32Arr): Result(TensorCpu.F32Matrix, String) do
+    let (rows, cols) = TensorCpu.shape(x)
+    let? values = Nn.rms_norm(TensorCpu.data_f32(x), scale, 0.000001, 1)
+    TensorCpu.from_f32(rows, cols, values)
+  end
+
+  pfn attend(x: TensorCpu.F32Matrix, weights: ChronosAttention, visible: NativeF32Arr, series: Int,
+              across_series: Bool): Result(TensorCpu.F32Matrix, String) do
+    let? norm = normalized(x, weights.scale)
+    let? v = project(norm, weights.value)
+    let? attended = if across_series && series == 1 do
+      Ok(v)
+    else
+      let (rows, cols) = TensorCpu.shape(v)
+      let? q = project(norm, weights.query)
+      let? k = project(norm, weights.key)
+      let? data = attention_native(TensorCpu.data_f32(q), TensorCpu.data_f32(k), TensorCpu.data_f32(v),
+                                   visible, series, across_series)
+      TensorCpu.from_f32(rows, cols, data)
+    end
+    let? mixed = project(attended, weights.output)
+    add(x, mixed)
+  end
+
+  pfn encode(x: TensorCpu.F32Matrix, blocks: List(ChronosBlock), visible: NativeF32Arr, series: Int): Result(TensorCpu.F32Matrix, String) do
+    match blocks do
+      Nil -> Ok(x)
+      Cons(block, rest) ->
+        let? temporal = attend(x, block.temporal, visible, series, false)
+        let? mixed = attend(temporal, block.across, visible, series, true)
+        let? norm = normalized(mixed, block.ff_scale)
+        let? expanded = project(norm, block.expand)
+        let? activated = relu(expanded)
+        let? output = project(activated, block.project)
+        let? hidden = add(mixed, output)
+        encode(hidden, rest, visible, series)
+    end
+  end
+
+  pfn valid_value(value: Float): Bool do
+    float_is_nan(value) || Math.abs(value) <= 3.4028234663852886e38
+  end
+
+  pfn scale(values: List(Float)): ChronosScale do
+    let data = List.filter(values, fn value -> !float_is_nan(value))
+    let count = List.length(data)
+    if count == 0 do
+      {center: 0.0, spread: 1.0}
+    else
+      let n = int_to_float(count)
+      let center = List.fold_left(data, 0.0, fn (sum, x) -> sum +. x) /. n
+      let variance = List.fold_left(data, 0.0, fn (sum, x) ->
+        let distance = x -. center
+        sum +. distance *. distance) /. n
+      let spread = if variance == 0.0 do 0.00001 else math_sqrt(variance) end
+      {center: center, spread: spread}
+    end
+  end
+
+  pfn asinh(value: Float): Float do
+    let absolute = Math.abs(value)
+    if absolute < 0.00000001 do value else
+      let magnitude = math_log(absolute +. math_sqrt(1.0 +. absolute *. absolute))
+      if value < 0.0 do 0.0 -. magnitude else magnitude end
+    end
+  end
+
+  pfn patch_features(raw: List(Float), stats: ChronosScale, time: Int): List(Float) do
+    let times = List.map(List.range(time, time + patch), fn t -> int_to_float(t) /. 8192.0)
+    let values = List.map(raw, fn value ->
+      if float_is_nan(value) do 0.0 else asinh((value -. stats.center) /. stats.spread) end)
+    let mask = List.map(raw, fn value -> if float_is_nan(value) do 0.0 else 1.0 end)
+    List.append(times, List.append(values, mask))
+  end
+
+  doc """Rounding the history length up to a patch adds fewer than sixteen samples."""
+  @[lemma]
+  fn padded_extent(length: {Int | _ >= 1 && _ <= 8192})
+      : {Unit | ((length + 15) / 16) * 16 >= length && ((length + 15) / 16) * 16 <= length + 15} do
+    ()
+  end
+
+  pfn numeric_series(values: List(Float)): List(Float) do
+    NativeArray.to_list_f32(NativeArray.from_list_f32(values))
+  end
+
+  pfn patch_series(series: Covariate, horizon: Int): (List(Float), List(Float), ChronosScale) do
+    let length = List.length(series.past)
+    let past = numeric_series(List.drop(series.past, Math.max_int(length - max_context, 0)))
+    let stats = scale(past)
+    let count = List.length(past)
+    let padded = (count + 15) / patch * patch
+    let padded_future = (horizon + 15) / patch * patch
+    let history = List.chunks(List.append(List.repeat(float_nan(), padded - count), past), 16)
+    let ahead = numeric_series(series.future)
+    let future = List.chunks(List.append(ahead, List.repeat(float_nan(), padded_future - horizon)), 16)
+    let before = List.map(List.enumerate(history), fn entry ->
+      let (index, row) = entry
+      patch_features(row, stats, index * patch - padded))
+    let after = List.map(List.enumerate(future), fn entry ->
+      let (index, row) = entry
+      patch_features(row, stats, index * patch))
+    let visible = List.map(history, fn row -> if List.any(row, fn value -> !float_is_nan(value)) do 1.0 else 0.0 end)
+    let values = List.concat(List.append(before, Cons(List.repeat(0.0, features), after)))
+    (values, List.append(visible, List.repeat(1.0, 1 + List.length(future))), stats)
+  end
+
+  pfn embedding_register(data: NativeF32Arr, shared: NativeF32Arr, stride: Int,
+                          start: Int, series: Int, column: Int): NativeF32Arr do
+    if series == 0 do data else
+      let next = NativeArray.set_f32(data, start + column, NativeArray.get_f32(shared, width + column))
+      if column + 1 == width do
+        embedding_register(next, shared, stride, start + stride, series - 1, 0)
+      else
+        embedding_register(next, shared, stride, start, series, column + 1)
+      end
+    end
+  end
+
+  pfn future_hidden(data: NativeF32Arr, start: Int, count: Int, index: Int, reversed: List(Float)): List(Float) do
+    if index == count do List.reverse(reversed) else
+      future_hidden(data, start, count, index + 1, Cons(NativeArray.get_f32(data, start + index), reversed))
+    end
+  end
+
+  pfn recover(data: NativeF32Arr, stats: ChronosScale, step: Int, index: Int): Float do
+    let offset = (step / patch) * 208 + index * patch + step % patch
+    math_sinh(NativeArray.get_f32(data, offset)) *. stats.spread +. stats.center
+  end
+
+  pfn prepare_core(weights: ChronosWeights, input: ChronosRequest, series_count: Int)
+      : Result(ChronosPrepared, String) do
+    let target = {past: input.history, future: List.repeat(float_nan(), input.horizon)}
+    let (target_values, target_mask, stats) = patch_series(target, input.horizon)
+    let prepared = List.map(input.covariates, fn cov -> patch_series(cov, input.horizon))
+    let data = List.concat(Cons(target_values, List.map(prepared, fn row -> let (values, _, _) = row
+      values)))
+    let visibility = List.concat(Cons(target_mask, List.map(prepared, fn row -> let (_, visible, _) = row
+      visible)))
+    let tokens = List.length(target_mask)
+    let visible = NativeArray.from_list_f32(visibility)
+    let future = (input.horizon + 15) / patch
+    let register = tokens - future - 1
+    let? patches = TensorCpu.from_f32(series_count * tokens, features, NativeArray.from_list_f32(data))
+    let? embedded = projected(patches, weights.input)
+    let embeddings = embedding_register(TensorCpu.data_f32(embedded), weights.shared, tokens * width,
+                                         register * width, series_count, 0)
+    let encoder = {hidden: embeddings, visible: visible, series: series_count, tokens: tokens, future_patches: future}
+    Ok(ChronosReady({encoded_input: encoder, scaling: stats, horizon: input.horizon}))
+  end
+
+  doc """Expose the prepared FP32 activation grid and its visible-token mask for an encoder backend."""
+  fn encoder_input(prepared: ChronosPrepared): ChronosEncoderInput do
+    match prepared do ChronosReady(data) -> data.encoded_input end
+  end
+
+  pfn attention_parameters(weights: ChronosAttention): ChronosAttentionParameters do
+    {scale: weights.scale, query: TensorCpu.data_f32(weights.query.weight),
+     key: TensorCpu.data_f32(weights.key.weight), value: TensorCpu.data_f32(weights.value.weight),
+     output: TensorCpu.data_f32(weights.output.weight)}
+  end
+
+  doc """Expose the six encoder layers in order. Projection matrices use output-by-input FP32 layout."""
+  fn encoder_parameters(model: ChronosModel): List(ChronosLayerParameters) do
+    match model do
+      ChronosLoaded(weights) ->
+        List.map(weights.blocks, fn block ->
+          {temporal: attention_parameters(block.temporal), across: attention_parameters(block.across),
+           ff_scale: block.ff_scale, expand: TensorCpu.data_f32(block.expand.weight),
+           project: TensorCpu.data_f32(block.project.weight)})
+    end
+  end
+
+  doc """Run the CPU encoder and return the target's future-patch rows for the forecast head."""
+  fn encode_cpu(model: ChronosModel, prepared: ChronosPrepared): Result(NativeF32Arr, String) do
+    match model do
+      ChronosLoaded(weights) ->
+        let input = encoder_input(prepared)
+        let? x = TensorCpu.from_f32(input.series * input.tokens, width, input.hidden)
+        let? encoded = encode(x, weights.blocks, input.visible, input.series)
+        let start = (input.tokens - input.future_patches) * width
+        let output = future_hidden(TensorCpu.data_f32(encoded), start, input.future_patches * width, 0, Nil)
+        Ok(NativeArray.from_list_f32(output))
+    end
+  end
+
+  doc """Project target encoder rows through the shared forecast head and recover P10, P50 and P90."""
+  fn finish_encoding(model: ChronosModel, prepared: ChronosPrepared, rows: NativeF32Arr)
+      : Result(List(Quantiles), String) do
+    match (model, prepared) do
+      (ChronosLoaded(weights), ChronosReady(data)) -> finish_core(weights, data, rows)
+    end
+  end
+
+  pfn finish_core(weights: ChronosWeights, data: ChronosPreparedData, rows: NativeF32Arr)
+      : Result(List(Quantiles), String) do
+    let? forecast = TensorCpu.from_f32(data.encoded_input.future_patches, width, rows)
+    let? norm = normalized(forecast, weights.norm)
+    let? projected_output = projected(norm, weights.output)
+    let raw = TensorCpu.data_f32(projected_output)
+    let stats = data.scaling
+    let result = List.map(List.range(0, data.horizon), fn step ->
+      {p10: recover(raw, stats, step, 2), p50: recover(raw, stats, step, 6), p90: recover(raw, stats, step, 10)})
+    if List.all(result, fn row -> List.all([row.p10, row.p50, row.p90], fn x -> !float_is_nan(x) && !float_is_infinite(x))) do
+      Ok(result)
+    else Err("Chronos-2 forecast exceeds the finite range") end
+  end
+
+  doc """Validate a forecast request and prepare the inputs shared by encoder backends."""
+  fn prepare_encoding(model: ChronosModel, input: ChronosRequest): Result(ChronosPrepared, String) do
+    let count = List.length(input.history)
+    let series = 1 + List.length(input.covariates)
+    if input.horizon < 1 || input.horizon > max_horizon do
+      Err("Chronos-2 horizon must be an integer from 1 to 1024")
+    else if series > 8 do
+      Err("Chronos-2 accepts at most seven covariates")
+    else if !List.all(input.history, valid_value) ||
+            !List.any(List.drop(input.history, Math.max_int(count - max_context, 0)), fn value -> !float_is_nan(value)) do
+      Err("Chronos-2 history needs a finite FP32 observation in the most recent 8192 steps")
+    else if !List.all(input.covariates, fn cov ->
+        List.length(cov.past) == count && List.length(cov.future) == input.horizon &&
+        List.all(cov.past, valid_value) && List.all(cov.future, valid_value)) do
+      Err("Chronos-2 covariates need finite FP32 values or null, aligned with history and horizon")
+    else
+      match model do ChronosLoaded(weights) -> prepare_core(weights, input, series) end
+    end end end end
+  end
+  doc """
+  Forecast 1 to 1024 regular steps for one target with up to seven numeric covariates.
+  Use float_nan() for missing steps. The most recent 8192 history steps are used.
+  Each covariate must align with the full target history and the forecast horizon.
+  """
+  fn predict(model: ChronosModel, input: ChronosRequest): Result(List(Quantiles), String) do
+    let? prepared = prepare_encoding(model, input)
+    let? encoded = encode_cpu(model, prepared)
+    finish_encoding(model, prepared, encoded)
+  end
+
+end

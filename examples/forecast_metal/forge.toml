@@ -1,0 +1,13 @@
+[package]
+name = "forecast_metal"
+version = "0.1.0"
+type = "app"
+
+[deps]
+march_ml = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
+
+[[ffi]]
+os = "macos"
+dependencies = ["march_ml", "blas"]
+sources = ["native/chronos_metal.m"]
+link = ["-framework Foundation", "-framework Metal", "-framework MetalPerformanceShaders", "-framework MetalPerformanceShadersGraph"]

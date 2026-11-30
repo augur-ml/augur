@@ -7,10 +7,11 @@ description = "CPU inference for Hugging Face models in March"
 
 [deps]
 tensor_cpu = { path = "../tensor_cpu", grant = ["IO.Foreign"] }
+image_codec = { path = "../image_codec", grant = ["IO.FileRead", "IO.Foreign"] }
 
 [[ffi]]
-dependencies = ["blas"]
-sources = ["native/safe_tensors.c", "native/checkpoint.c", "native/bert_encoder.c", "native/encoder_grad.c", "native/decoder_cpu.c", "native/gguf.c"]
+dependencies = ["blas", "image_codec"]
+sources = ["native/safe_tensors.c", "native/checkpoint.c", "native/bert_encoder.c", "native/encoder_grad.c", "native/decoder_cpu.c", "native/gguf.c", "native/forecast_attention.c"]
 
 [[ffi.rust]]
 crate = "native/tokenizer"
@@ -20,3 +21,8 @@ lib = "march_ml_tokenizer"
 command = "march_ml.hf"
 module = "forge/cmd_hf.march"
 doc = "Fetch pinned Hugging Face checkpoints and run local inference"
+
+[archive.task.forecast]
+command = "march_ml.forecast"
+module = "forge/cmd_forecast.march"
+doc = "Backtest and predict on a fixed time grid with March forecasting models"

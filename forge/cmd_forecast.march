@@ -1,0 +1,18 @@
+mod CmdForecast do
+  needs IO.Console
+  needs IO.Process
+  import CompiledTask
+
+  pfn usage(): Unit do
+    CompiledTask.say("Usage: forge [--offline] march_ml.forecast backtest REQUEST.json [--cache-dir DIR]")
+    CompiledTask.say("       forge [--offline] march_ml.forecast predict REQUEST.json [--cache-dir DIR]")
+  end
+
+  fn main(): Unit do
+    match Authority.must(System.env("FORGE_TASK_ARGS")) do
+      None | Some("") | Some("--help") -> usage()
+      Some(raw) ->
+        CompiledTask.run("march_ml.forecast", "forecast runner", "forecast_runner.march", String.split(raw, "\n"))
+    end
+  end
+end

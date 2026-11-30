@@ -23,6 +23,14 @@ on:
         description: Git ref for tensor_cpu
         required: true
         type: string
+      image_codec_repository:
+        description: GitHub repository (owner/name) for the image_codec sibling package
+        required: true
+        type: string
+      image_codec_ref:
+        description: Git ref for image_codec
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -114,6 +122,15 @@ jobs:
           token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
           persist-credentials: false
 
+      - name: Check out the image codec sibling package
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.image_codec_repository }}
+          ref: ${{ inputs.image_codec_ref }}
+          path: packages/image_codec
+          token: ${{ secrets.MODEL_DEPS_READ_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Set up uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -146,6 +163,17 @@ jobs:
           server="$RUNNER_TEMP/llama-${LLAMA_RELEASE}/llama-server"
           "$server" --version
           printf 'LLAMA_SERVER=%s\n' "$server" >> "$GITHUB_ENV"
+
+      - name: Replay pinned datasets through native March forecasting
+        working-directory: packages/march_ml
+        env:
+          OPENBLAS_NUM_THREADS: "2"
+          VECLIB_MAXIMUM_THREADS: "2"
+        run: |
+          cache="$RUNNER_TEMP/march-ml-models"
+          forge march_ml.hf autogluon/chronos-2-small --fetch-only --cache-dir "$cache/hf"
+          uv run --python 3.11 scripts/replay_forecasts.py --fetch --verify \
+            --cache-dir "$cache/forecast" --model-cache "$cache/hf" --output "$cache/replays"
 
       - name: Verify real checkpoints against CPU references
         working-directory: packages/march_ml

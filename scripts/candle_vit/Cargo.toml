@@ -1,0 +1,13 @@
+[package]
+name = "candle-vit-reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Official Hugging Face Candle release, source commit 59f8e903ca80a32ea7f8514b39748fc979e69e82.
+candle-core = "=0.11.1"
+candle-nn = "=0.11.1"
+candle-transformers = "=0.11.1"
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+serde_json = "1"

@@ -1,0 +1,204 @@
+mod ForecastMetal do
+  needs Ffi
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Foreign.Blocking
+  needs IO.Process
+  import Chronos2
+  import ChronosMetal
+  import ForecastJson
+
+  ptype MetalCase = {name: String, requests: List(Chronos2.ChronosRequest)}
+  ptype MetalTimes = {encoder_ms: Float, forecast_ms: Float}
+
+  pfn read_json(path: String): Result(JsonValue, String) do
+    let? result = Result.map_err(File.read(path), Authority.describe)
+    let? contents = Result.map_err(result, fn _ -> "Could not read the benchmark fixture " ++ path)
+    Json.parse(contents)
+  end
+
+  pfn field(value: JsonValue, name: String): Result(JsonValue, String) do
+    match Json.get(value, name) do
+      Some(result) -> Ok(result)
+      None -> Err("Missing fixture field " ++ name)
+    end
+  end
+
+  pfn array(value: JsonValue): Result(List(JsonValue), String) do
+    match value do
+      Json.Array(values) -> Ok(values)
+      _ -> Err("Expected a fixture array")
+    end
+  end
+
+  pfn array_field(value: JsonValue, name: String): Result(List(JsonValue), String) do
+    let? raw = field(value, name)
+    array(raw)
+  end
+
+  pfn number(value: JsonValue): Result(Float, String) do
+    match value do
+      Json.Number(x) -> Ok(x)
+      Json.Null -> Ok(float_nan())
+      _ -> Err("Fixture series needs numbers or nulls")
+    end
+  end
+
+  pfn series(value: JsonValue, name: String): Result(List(Float), String) do
+    let? raw = array_field(value, name)
+    Result.collect(List.map(raw, number))
+  end
+
+  pfn covariate(value: JsonValue): Result(Chronos2.Covariate, String) do
+    let? past = series(value, "past")
+    let? future = series(value, "future")
+    Ok({past: past, future: future})
+  end
+
+  pfn request(value: JsonValue): Result(Chronos2.ChronosRequest, String) do
+    let? history = series(value, "history")
+    let? size = field(value, "horizon")
+    let? horizon = match size do
+      Json.Number(x) when x >= 1.0 && x <= 1024.0 && x == int_to_float(float_floor(x)) -> Ok(float_to_int(x))
+      _ -> Err("Invalid fixture horizon")
+    end
+    let? raw = array_field(value, "covariates")
+    let? covariates = Result.collect(List.map(raw, covariate))
+    Ok({history: history, horizon: horizon, covariates: covariates})
+  end
+
+  pfn read_case(value: JsonValue): Result(MetalCase, String) do
+    let? raw_name = field(value, "name")
+    let? name = match raw_name do
+      Json.Str(text) -> Ok(text)
+      _ -> Err("Expected a fixture case name")
+    end
+    let? raw = array_field(value, "requests")
+    let? requests = Result.collect(List.map(raw, request))
+    if List.is_empty(requests) do Err("Fixture case has no requests") else
+      Ok({name: name, requests: requests})
+    end
+  end
+
+  pfn finish(model: Chronos2.ChronosModel, prepared: List(Chronos2.ChronosPrepared),
+              encoded: List(NativeF32Arr)): Result(List(List(Chronos2.Quantiles)), String) do
+    if List.length(prepared) != List.length(encoded) do Err("Encoder returned the wrong batch size") else
+      Result.collect(List.zip_with(prepared, encoded, fn (input, output) -> Chronos2.finish_encoding(model, input, output)))
+    end
+  end
+
+  pfn encode_cpu(model: Chronos2.ChronosModel, prepared: List(Chronos2.ChronosPrepared))
+      : Result(List(NativeF32Arr), String) do
+    Result.collect(List.map(prepared, fn item -> Chronos2.encode_cpu(model, item)))
+  end
+
+  pfn error(reference: List(List(Chronos2.Quantiles)), gpu: List(List(Chronos2.Quantiles))): Result(Float, String) do
+    if List.length(reference) != List.length(gpu) do Err("CPU and Metal batch lengths differ") else
+      let pairs = List.zip(reference, gpu)
+      if !List.all(pairs, fn item -> let (a, b) = item
+          List.length(a) == List.length(b)) do Err("CPU and Metal forecast horizons differ") else
+        let errors = List.concat(List.map(pairs, fn pair ->
+          let (cpu_rows, gpu_rows) = pair
+          List.concat(List.zip_with(cpu_rows, gpu_rows, fn (cpu, metal) ->
+            [(cpu.p10, metal.p10), (cpu.p50, metal.p50), (cpu.p90, metal.p90)]))))
+        if List.all(errors, fn values ->
+            let (cpu, metal) = values
+            Math.abs(cpu -. metal) <= 0.002 +. Math.abs(cpu) *. 0.00002) do
+          Ok(List.fold_left(errors, 0.0, fn (worst, values) ->
+            let (a, b) = values
+            Math.max_float(worst, Math.abs(a -. b))))
+        else Err("Metal forecasts differ from the CPU reference outside tolerance") end
+      end
+    end
+  end
+
+  pfn time_cpu(model: Chronos2.ChronosModel, fixture: MetalCase,
+                prepared: List(Chronos2.ChronosPrepared)): Result(MetalTimes, String) do
+    let start = ChronosMetal.clock_ms()
+    let? _ = encode_cpu(model, prepared)
+    let elapsed = ChronosMetal.clock_ms() -. start
+    let full_start = ChronosMetal.clock_ms()
+    let? _ = Result.collect(List.map(fixture.requests, fn input -> Chronos2.predict(model, input)))
+    Ok({encoder_ms: elapsed, forecast_ms: ChronosMetal.clock_ms() -. full_start})
+  end
+
+  pfn time_gpu(model: Chronos2.ChronosModel, metal: ChronosMetal.MetalEncoder, fixture: MetalCase,
+                prepared: List(Chronos2.ChronosPrepared)): Result(MetalTimes, String) do
+    let start = ChronosMetal.clock_ms()
+    let? _ = ChronosMetal.encode(metal, prepared)
+    let elapsed = ChronosMetal.clock_ms() -. start
+    let full_start = ChronosMetal.clock_ms()
+    let? fresh = Result.collect(List.map(fixture.requests, fn input -> Chronos2.prepare_encoding(model, input)))
+    let? projected = ChronosMetal.encode(metal, fresh)
+    let? _ = finish(model, fresh, projected)
+    Ok({encoder_ms: elapsed, forecast_ms: ChronosMetal.clock_ms() -. full_start})
+  end
+
+  pfn median(samples: List(Float)): Float do
+    let sorted = List.sort_by(samples, fn (a, b) -> a < b)
+    Option.unwrap_or(List.nth_opt(sorted, List.length(samples) / 2), float_nan())
+  end
+
+  pfn times(label: String, samples: List(MetalTimes)): (String, JsonValue) do
+    (label, Json.encode_object([
+      ("encoder_ms", Json.encode_number(median(List.map(samples, fn row -> row.encoder_ms)))),
+      ("forecast_ms", Json.encode_number(median(List.map(samples, fn row -> row.forecast_ms))))
+    ]))
+  end
+
+  pfn run_case(model: Chronos2.ChronosModel, metal: ChronosMetal.MetalEncoder,
+                fixture: MetalCase, repeats: Int): Result(JsonValue, String) do
+    let? prepared = Result.collect(List.map(fixture.requests, fn input -> Chronos2.prepare_encoding(model, input)))
+    let? cpu_encoded = encode_cpu(model, prepared)
+    let? reference = finish(model, prepared, cpu_encoded)
+    let start = ChronosMetal.clock_ms()
+    let? gpu_encoded = ChronosMetal.encode(metal, prepared)
+    let first_gpu_ms = ChronosMetal.clock_ms() -. start
+    let? forecasts = finish(model, prepared, gpu_encoded)
+    let? max_error = error(reference, forecasts)
+    let iterations = List.range(0, repeats)
+    let? cpu = Result.collect(List.map(iterations, fn _ -> time_cpu(model, fixture, prepared)))
+    let? gpu = Result.collect(List.map(iterations, fn _ -> time_gpu(model, metal, fixture, prepared)))
+    Ok(Json.encode_object([
+      ("case", Json.encode_string(fixture.name)), ("batch", Json.encode_int(List.length(prepared))),
+      ("first_gpu_encoder_ms", Json.encode_number(first_gpu_ms)),
+      ("max_absolute_forecast_error", Json.encode_number(max_error)), times("cpu", cpu), times("metal", gpu)
+    ]))
+  end
+
+  pfn run(checkpoint: String, path: String, repeats: Int): Result(Unit, String) do
+    let? raw = read_json(path)
+    let? items = array_field(raw, "cases")
+    let? cases = Result.collect(List.map(items, read_case))
+    let? model = Chronos2.load(checkpoint)
+    let upload_start = ChronosMetal.clock_ms()
+    let? metal = ChronosMetal.create(model)
+    let upload_ms = ChronosMetal.clock_ms() -. upload_start
+    Authority.must(println(ForecastJson.render(Json.encode_object([
+      ("weight_upload_ms", Json.encode_number(upload_ms)), ("repeats", Json.encode_int(repeats))
+    ]))))
+    let? _ = Result.collect(List.map(cases, fn fixture ->
+      let? row = Result.map_err(run_case(model, metal, fixture, repeats), fn message -> fixture.name ++ ": " ++ message)
+      Authority.must(println(ForecastJson.render(row)))
+      Ok(())))
+    Ok(())
+  end
+
+  fn main(): Unit do
+    let result = match List.drop(Authority.must(System.argv()), 1) do
+      [checkpoint, fixture, count] ->
+        match string_to_int(count) do
+          Some(repeats) when repeats >= 1 && repeats <= 25 -> run(checkpoint, fixture, repeats)
+          _ -> Err("Repetitions must be between 1 and 25")
+        end
+      _ -> Err("Usage: forecast_metal CHECKPOINT_DIR FIXTURE.json REPETITIONS")
+    end
+    match result do
+      Ok(_) -> ()
+      Err(message) ->
+        Authority.must(IO.warn(message))
+        Authority.must(System.exit(1))
+    end
+  end
+end

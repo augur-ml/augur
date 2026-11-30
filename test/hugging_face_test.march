@@ -31,7 +31,7 @@ mod HuggingFaceTest do
 
   test "the catalog distinguishes encoder, decoder, and verified GGUF variants" do
     let choices = HfCatalog.entries()
-    assert List.length(choices) == 10
+    assert List.length(choices) == 12
     match (HfCatalog.find("Qwen/Qwen2.5-0.5B-Instruct-GGUF", None),
            HfCatalog.find("Qwen/Qwen2.5-0.5B-Instruct-GGUF", Some("q8_0"))) do
       (Ok(default_entry), Ok(q8)) ->
@@ -48,6 +48,25 @@ mod HuggingFaceTest do
       { cache_dir: cache, offline: true, variant: None })
     expect_error(result, "model.safetensors (missing)")
     expect_error(result, "tokenizer.json (missing)")
+    assert !Authority.must(Dir.exists(cache))
+  end
+
+  test "an offline ViT cache miss names all image model assets without writing" do
+    let cache = ".march/hf-vit-absent-" ++ int_to_string(Authority.must(System.pid()))
+    let result = HuggingFace.load("google/vit-base-patch16-224",
+      { cache_dir: cache, offline: true, variant: None })
+    expect_error(result, "config.json (missing)")
+    expect_error(result, "preprocessor_config.json (missing)")
+    expect_error(result, "model.safetensors (missing)")
+    assert !Authority.must(Dir.exists(cache))
+  end
+
+  test "an offline Chronos cache miss names the checkpoint assets without writing" do
+    let cache = ".march/hf-chronos-absent-" ++ int_to_string(Authority.must(System.pid()))
+    let result = HuggingFace.load("autogluon/chronos-2-small",
+      { cache_dir: cache, offline: true, variant: None })
+    expect_error(result, "config.json (missing)")
+    expect_error(result, "model.safetensors (missing)")
     assert !Authority.must(Dir.exists(cache))
   end
 

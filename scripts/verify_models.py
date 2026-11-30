@@ -50,6 +50,8 @@ CHECKPOINTS = (
 )
 GGUF_NAME = "Qwen2.5-0.5B-Instruct-GGUF"
 GGUF_VARIANTS = ("q4_0", "q8_0")
+VIT_NAME = "vit-base-patch16-224"
+CHRONOS_NAME = "chronos-2-small"
 
 
 def run(*command):
@@ -73,6 +75,7 @@ def catalog_entries():
     entries = json.loads(result)
     snapshots = {(entry["legacy_dir"], entry["variant"]): entry for entry in entries}
     expected = {(name, "safetensors") for name, _, _ in CHECKPOINTS}
+    expected.update((name, "safetensors") for name in (VIT_NAME, CHRONOS_NAME))
     expected.update((GGUF_NAME, variant) for variant in GGUF_VARIANTS)
     if snapshots.keys() != expected or len(entries) != len(snapshots):
         raise ValueError("The Hugging Face catalog and reference cases must cover the same snapshots")
@@ -137,13 +140,24 @@ def verify(models_dir, llama_server):
         if name == "all-MiniLM-L6-v2":
             verify_offline_task(directory, entry)
 
+    print(f"== {VIT_NAME} (SafeTensors, Candle reference) ==", flush=True)
+    hf_cache = models_dir / "hf"
+    vit_entry = catalog[VIT_NAME, "safetensors"]
+    run("forge", "march_ml.hf", vit_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
+    run(sys.executable, SCRIPTS / "verify_vit.py", "--cache-dir", hf_cache)
+
+    print("== Chronos-2 Small (SafeTensors, upstream CPU reference) ==", flush=True)
+    chronos_entry = catalog[CHRONOS_NAME, "safetensors"]
+    run("forge", "march_ml.hf", chronos_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
+    run("uv", "run", "--python", "3.11", SCRIPTS / "verify_chronos.py", "--cache-dir", hf_cache)
+
     print("== Qwen2.5-0.5B-Instruct (GGUF Q4_0 and Q8_0) ==", flush=True)
     directory = models_dir / GGUF_NAME
     for quantization in GGUF_VARIANTS:
         run("sh", SCRIPTS / "fetch_qwen_gguf.sh", quantization, directory)
         check_snapshot(directory, catalog[GGUF_NAME, quantization])
     run(sys.executable, SCRIPTS / "verify_gguf.py", llama_server, directory)
-    print(f"Verified {len(CHECKPOINTS)} SafeTensors checkpoints and {len(GGUF_VARIANTS)} GGUF files.", flush=True)
+    print(f"Verified {len(CHECKPOINTS) + 2} SafeTensors checkpoints and {len(GGUF_VARIANTS)} GGUF files.", flush=True)
 
 
 def main():
@@ -151,7 +165,7 @@ def main():
     parser.add_argument("--models-dir", type=Path, default=PROJECT / ".models", help="Checkpoint cache directory")
     parser.add_argument("--llama-server", type=Path, help="Path to llama-server (defaults to PATH lookup)")
     args = parser.parse_args()
-    for tool in ("forge", "uv", "curl"):
+    for tool in ("forge", "uv", "curl", "cargo"):
         if shutil.which(tool) is None:
             parser.error(f"{tool} is required on PATH")
     llama_server = args.llama_server or shutil.which("llama-server")

@@ -1,0 +1,127 @@
+mod ForecastCsv do
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Process
+  import ForecastBacktest
+  import ForecastJson
+
+  pfn read_observation(row_number: Int, columns: List(String)): Result(Forecast.Observation, String) do
+    let prefix = "CSV record " ++ int_to_string(row_number) ++ ": "
+    match columns do
+      [date, value] ->
+        let day = String.trim(date)
+        if String.byte_size(day) != 10 do
+          Err(prefix ++ "expected a date in YYYY-MM-DD format")
+        else if String.starts_with(day, "0000-") do
+          Err(prefix ++ "year must be between 0001 and 9999")
+        else
+          let? dt = Result.map_err(DateTime.parse(day), fn reason -> prefix ++ reason)
+          if DateTime.format(dt, "%Y-%m-%d") != day do
+            Err(prefix ++ "expected a date in YYYY-MM-DD format")
+          else
+            let? amount = Result.map_err(String.to_float(String.trim(value)), fn reason -> prefix ++ reason)
+            Ok({day: DateTime.to_timestamp(dt) / 86400, value: amount})
+          end
+        end end
+      _ -> Err(prefix ++ "expected exactly two columns")
+    end
+  end
+
+  pfn read_csv(path: String): Result(List(Forecast.Observation), String) do
+    let? read = Result.map_err(Csv.read_csv(path), Authority.describe)
+    let? rows = Result.map_err(read, fn _ -> "Could not read forecast CSV " ++ path)
+    match rows do
+      Cons(["ds", "y"], data) ->
+        Result.collect(List.map(List.enumerate(data), fn entry ->
+          let (index, columns) = entry
+          read_observation(index + 2, columns)))
+      _ -> Err("Expected a ds,y CSV header")
+    end
+  end
+
+  pfn date_value(day: Int): JsonValue do
+    Json.encode_string(DateTime.format(DateTime.from_timestamp(day * 86400), "%Y-%m-%d"))
+  end
+
+  pfn maybe_number(value: Option(Float)): JsonValue do
+    match value do
+      Some(x) -> Json.encode_number(x)
+      None -> Json.encode_null()
+    end
+  end
+
+  pfn interval_value(interval: Option(ForecastBacktest.Interval)): JsonValue do
+    match interval do
+      None -> Json.encode_null()
+      Some(band) -> Json.encode_object([
+        ("lower", Json.encode_number(band.lower)),
+        ("upper", Json.encode_number(band.upper)),
+        ("samples", Json.encode_int(band.samples))
+      ])
+    end
+  end
+
+  pfn encode_point(row: ForecastBacktest.Point): JsonValue do
+    Json.encode_object([
+      ("ds", date_value(row.day)), ("yhat", Json.encode_number(row.value)),
+      ("interval", interval_value(row.interval))
+    ])
+  end
+
+  pfn encode_lead(row: ForecastBacktest.LeadScore): JsonValue do
+    Json.encode_object([
+      ("lead", Json.encode_int(row.lead)), ("scored", Json.encode_int(row.score.scored)),
+      ("mae", maybe_number(row.score.mae))
+    ])
+  end
+
+  pfn encode_interval_check(check: ForecastBacktest.IntervalCheck): JsonValue do
+    Json.encode_object([
+      ("scored", Json.encode_int(check.scored)), ("covered", Json.encode_int(check.covered)),
+      ("mean_width", maybe_number(check.mean_width))
+    ])
+  end
+
+  pfn method_fields(method: ForecastBacktest.Method): List((String, JsonValue)) do
+    match method do
+      ForecastBacktest.LastValue -> [("method", Json.encode_string("last_value"))]
+      ForecastBacktest.SeasonalNaive(period) -> [("method", Json.encode_string("seasonal_naive")), ("period", Json.encode_int(period))]
+      ForecastBacktest.ExponentialSmoothing(alpha) -> [("method", Json.encode_string("exponential_smoothing")), ("alpha", Json.encode_number(alpha))]
+      ForecastBacktest.Additive -> [("method", Json.encode_string("additive"))]
+    end
+  end
+
+  pfn encode_model(model: ForecastBacktest.ModelReport): JsonValue do
+    Json.encode_object(List.append(method_fields(model.method), [
+      ("scored", Json.encode_int(model.score.scored)), ("mae", maybe_number(model.score.mae)),
+      ("by_lead", Json.encode_array(List.map(model.by_lead, encode_lead))),
+      ("interval_check", encode_interval_check(model.interval_check)),
+      ("forecast", Json.encode_array(List.map(model.forecast, encode_point)))
+    ]))
+  end
+
+  pfn run(path: String): Result(JsonValue, String) do
+    let? observations = read_csv(path)
+    let methods = [ForecastBacktest.LastValue, ForecastBacktest.SeasonalNaive(7),
+                   ForecastBacktest.ExponentialSmoothing(0.3), ForecastBacktest.Additive]
+    let? report = ForecastBacktest.evaluate(observations, methods, ForecastBacktest.default_options())
+    Ok(Json.encode_object([
+      ("nominal_coverage", Json.encode_number(0.8)),
+      ("cutoffs", Json.encode_array(List.map(report.cutoffs, date_value))),
+      ("models", Json.encode_array(List.map(report.models, encode_model)))
+    ]))
+  end
+
+  fn main(): Unit do
+    let result = match List.drop(Authority.must(System.argv()), 1) do
+      [path] -> run(path)
+      _ -> Err("Usage: forge run --compiled examples/forecast_csv.march -- SERIES.csv")
+    end
+    match result do
+      Ok(report) -> Authority.must(IO.puts(ForecastJson.render(report)))
+      Err(message) ->
+        Authority.must(IO.warn(message))
+        Authority.must(System.exit(1))
+    end
+  end
+end

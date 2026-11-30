@@ -1,5 +1,5 @@
 mod HfCatalog do
-  type Loader = MiniLmEncoder | BgeEncoder | E5Encoder | DistilBertClassifier | CrossEncoder
+  type Loader = MiniLmEncoder | BgeEncoder | E5Encoder | DistilBertClassifier | CrossEncoder | VitImageClassifier | ChronosForecaster
     | Qwen3Decoder | Qwen25Decoder | SmolLm2Decoder | QwenGguf(String)
   type Asset = { name: String, url: String, sha256: String }
   type Entry = {
@@ -71,6 +71,17 @@ mod HfCatalog do
         ("special_tokens_map.json", "3c3507f36dff57bce437223db3b3081d1e2b52ec3e56ee55438193ecb2c94dd6"),
         ("vocab.txt", "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3"),
         ("model.safetensors", "821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae")
+      ]),
+      safe_tensors("google/vit-base-patch16-224", "3f49326eb077187dfe1c2a2bb15fbd74e6ab91e3",
+                   "vit-base-patch16-224", VitImageClassifier, [
+        ("config.json", "abdf73cc4ce79495a83f32a8c9265daa7a1363f5a3efa4704c88a6e7f45ad19d"),
+        ("preprocessor_config.json", "90d1ae427c27d2b9dcb01f6a62ba96aa67aac2de1697c59cd212055b5035c4a2"),
+        ("model.safetensors", "1cea07110a4a47edc51420b2dda6f3b8b58e7256e8f44b4ea6aa9696162ccb5d")
+      ]),
+      safe_tensors("autogluon/chronos-2-small", "ddec01313e50b6bc58ebaa92ede81bc24a3d9f9a",
+                   "chronos-2-small", ChronosForecaster, [
+        ("config.json", "f2780468adc8b16322aa0b6e28b26476c9401ecf64ab53292b6d2b0d3f423722"),
+        ("model.safetensors", "492290ae82bb89f9769e3479ce90b3179de1f33e600c34daa0352531538b23cd")
       ]),
       safe_tensors("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca",
                    "Qwen3-0.6B", Qwen3Decoder, [

@@ -1,0 +1,114 @@
+mod ForecastSeriesTest do
+  import Forecast
+  import ForecastSeries
+  import ForecastReplay
+
+  pfn require_ok(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(error) -> panic(error)
+    end
+  end
+
+  test "replay uses only observations and forecast vintages available at the cutoff" do
+    let data = require_ok(ForecastSeries.prepare(60, [
+      {at: 0, available_at: 60, value: 2.0},
+      {at: 60, available_at: 180, value: 7.0},
+      {at: 120, available_at: 180, value: 11.0},
+      {at: 180, available_at: 240, value: 15.0}
+    ], [
+      {name: "grid", at: 120, issued_at: 60, value: 8.0},
+      {name: "grid", at: 180, issued_at: 60, value: 10.0},
+      {name: "grid", at: 180, issued_at: 120, value: 12.0},
+      {name: "grid", at: 180, issued_at: 121, value: 999.0}
+    ]))
+    let frame = require_ok(ForecastSeries.frame(data, {cutoff: 120, start: 180}, 1))
+    assert frame.request.gap == 1
+    let delivery = ForecastSeries.delivery_covariates(frame)
+    match (frame.request.history, frame.request.covariates, frame.targets, delivery.request.covariates) do
+      ([first, missing], [grid], [target], [delivery_grid]) ->
+        assert first == 2.0 && float_is_nan(missing)
+        assert target.value == 15.0
+        match (grid.future, delivery_grid.future) do
+          ([gap, selected], [masked, same]) ->
+            assert gap == 8.0 && float_is_nan(masked) && selected == 12.0 && same == selected
+          _ -> assert false
+        end
+      _ -> assert false
+    end
+  end
+
+  test "replay scoring keeps lead positions when an actual is absent" do
+    let data = require_ok(ForecastSeries.prepare(60, [
+      {at: 0, available_at: 0, value: 5.0}, {at: 120, available_at: 120, value: 12.0}
+    ], []))
+    let frame = require_ok(ForecastSeries.frame(data, {cutoff: 60, start: 60}, 2))
+    let row = require_ok(ForecastReplay.score(frame, [
+      ForecastReplay.ForecastValue(0.0),
+      ForecastReplay.ForecastQuantiles(8.0, 10.0, 13.0)
+    ]))
+    assert List.length(row) == 1
+    match row do
+      [score] ->
+        assert score.lead == 2 && score.error == 2.0
+        assert score.width == 5.0 && score.covered
+        assert Math.abs(score.pinball -. (1.5 /. 3.0)) < 0.000001
+      _ -> assert false
+    end
+  end
+
+  test "grid validation rejects off-grid times and duplicate forecast vintages" do
+    let observations = [{at: 0, available_at: 60, value: 1.0}, {at: 60, available_at: 120, value: 2.0}]
+    assert Result.is_err(ForecastSeries.prepare(60, Cons({at: 23, available_at: 23, value: 4.0}, observations), []))
+    let vintage = {name: "grid", at: 120, issued_at: 60, value: 2.0}
+    assert Result.is_err(ForecastSeries.prepare(60, observations, [vintage, vintage]))
+  end
+
+  test "bias learns from earlier vintages and available actuals only" do
+    let data = require_ok(ForecastSeries.prepare(60, [
+      {at: 0, available_at: 60, value: 10.0},
+      {at: 60, available_at: 90, value: 13.0},
+      {at: 120, available_at: 150, value: 15.0},
+      {at: 180, available_at: 210, value: 17.0},
+      {at: 240, available_at: 360, value: 110.0},
+      {at: 300, available_at: 300, value: 810.0}
+    ], List.map([60, 120, 180, 240, 300], fn at ->
+      {name: "grid", at: at, issued_at: at, value: 10.0})))
+    let earlier = List.map([60, 120, 180, 240, 300], fn at ->
+      require_ok(ForecastSeries.frame(data, {cutoff: at, start: at}, 1)))
+    assert ForecastReplay.fit_bias(List.take(earlier, 2), "grid", 300, 1) == [0.0]
+    assert ForecastReplay.fit_bias(earlier, "grid", 300, 1) == [5.0]
+    assert ForecastReplay.fit_bias(earlier, "grid", 420, 1) == [7.0]
+  end
+
+  test "a custom replay model only gets available earlier outcomes" do
+    let data = require_ok(ForecastSeries.prepare(60, [
+      {at: 0, available_at: 0, value: 2.0},
+      {at: 60, available_at: 180, value: 999.0},
+      {at: 120, available_at: 180, value: 5.0}
+    ], []))
+    let first = require_ok(ForecastSeries.frame(data, {cutoff: 60, start: 60}, 1))
+    let later = require_ok(ForecastSeries.frame(data, {cutoff: 120, start: 120}, 1))
+    let result = require_ok(ForecastReplay.run([later, first], [], fn inputs ->
+      let (_, training) = inputs
+      let visible = List.concat(List.map(training, fn frame -> frame.targets))
+      let seen = List.length(List.filter(visible, fn row -> ForecastSeries.finite(row.value)))
+      Ok(([ForecastReplay.ForecastValue(0.0)], seen))))
+    match result do
+      [(a, _, first_seen), (b, _, later_seen)] ->
+        assert a.cutoff == 60 && b.cutoff == 120
+        assert first_seen == 0 && later_seen == 0
+      _ -> assert false
+    end
+  end
+
+  test "the additive model preserves weekly phase on a sub-daily grid" do
+    let week = 28
+    let wave = fn index -> 2.0 +. math_cos(2.0 *. Math.pi() *. int_to_float(index % week) /. 28.0)
+    let history = List.map(List.range(0, 70), fn index -> {day: index, value: wave(index)})
+    let defaults = Forecast.default_options()
+    let fitted = require_ok(Forecast.fit_fixed(history, {defaults with weekly_order: 1, ridge: 0.0}, 21600))
+    let forecast = require_ok(Forecast.predict(fitted, [70, 84, 91]))
+    assert List.all(forecast, fn row -> Math.abs(row.value -. wave(row.day)) < 0.000001)
+  end
+end

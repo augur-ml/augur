@@ -1,0 +1,172 @@
+mod ForecastReplay do
+  import ForecastSeries
+
+  type ReplayPrediction = ForecastValue(Float) | ForecastQuantiles(Float, Float, Float)
+  type ReplayError = {lead: Int, error: Float, pinball: Float, width: Float, covered: Bool}
+  type ReplayMetrics = {
+    scored: Int, mae: Float, probabilistic_scored: Int, pinball: Float, coverage: Float, width: Float
+  }
+
+  doc """The median is the point forecast when a model returns quantiles."""
+  fn point(prediction: ReplayPrediction): Float do
+    match prediction do
+      ForecastValue(value) -> value
+      ForecastQuantiles(_, median, _) -> median
+    end
+  end
+
+  pfn usable(prediction: ReplayPrediction): Bool do
+    match prediction do
+      ForecastValue(value) -> ForecastSeries.finite(value)
+      ForecastQuantiles(low, mid, high) ->
+        ForecastSeries.finite(low) && ForecastSeries.finite(mid) && ForecastSeries.finite(high) &&
+        low <= mid && mid <= high
+    end
+  end
+
+  pfn pinball(actual: Float, prediction: Float, quantile: Float): Float do
+    let error = actual -. prediction
+    Math.max_float(quantile *. error, (quantile -. 1.0) *. error)
+  end
+
+  pfn error_row(prediction: ReplayPrediction, actual: Float, lead: Int): ReplayError do
+    let error = Math.abs(actual -. point(prediction))
+    match prediction do
+      ForecastValue(_) -> {lead: lead, error: error, pinball: float_nan(), width: float_nan(), covered: false}
+      ForecastQuantiles(low, mid, high) ->
+        let loss = pinball(actual, low, 0.1) /. 3.0 +. pinball(actual, mid, 0.5) /. 3.0 +.
+                   pinball(actual, high, 0.9) /. 3.0
+        {lead: lead, error: error, pinball: loss, width: high -. low, covered: low <= actual && actual <= high}
+    end
+  end
+
+  doc """Validate model output before use or scoring."""
+  fn validate(horizon: Int, predictions: List(ReplayPrediction)): Result(Unit, String) do
+    if List.length(predictions) != horizon do Err("Model produced the wrong forecast horizon")
+    else if !List.all(predictions, usable) do Err("Forecast contains nonfinite values or unordered quantiles")
+    else Ok(()) end end
+  end
+
+  doc """Score every finite held-out actual at its original one-based delivery lead."""
+  fn score(frame: ForecastSeries.ForecastFrame, predictions: List(ReplayPrediction)): Result(List(ReplayError), String) do
+    let? _ = validate(frame.request.horizon, predictions)
+    if List.length(frame.targets) != frame.request.horizon do
+      Err("Data produced the wrong forecast horizon")
+    else
+      let pairs = List.zip(frame.targets, predictions)
+      let errors = List.filter_map(List.enumerate(pairs), fn entry ->
+        let (i, (actual, prediction)) = entry
+        if ForecastSeries.finite(actual.value) do Some(error_row(prediction, actual.value, i + 1)) else None end)
+      if List.all(errors, fn row -> ForecastSeries.finite(row.error) &&
+          !float_is_infinite(row.pinball) && !float_is_infinite(row.width)) do Ok(errors)
+      else Err("A forecast scoring error exceeded the finite range") end
+    end
+  end
+
+  doc """Return earlier origins in order with actuals masked until they are available."""
+  fn available_training(frames: List(ForecastSeries.ForecastFrame), cutoff: Int)
+      : List(ForecastSeries.ForecastFrame) do
+    let eligible = List.filter(frames, fn frame -> frame.request.origin.cutoff < cutoff)
+    let ordered = List.sort_by(eligible, fn (a, b) -> a.request.origin.cutoff < b.request.origin.cutoff)
+    List.map(ordered, fn frame ->
+      let available = List.map(frame.targets, fn row ->
+        if row.available_at <= cutoff do row else {row with value: float_nan()} end)
+      {frame with targets: available})
+  end
+
+  pfn replay(
+    frames: List(ForecastSeries.ForecastFrame), prior: List(ForecastSeries.ForecastFrame),
+    predict: (ForecastSeries.ForecastWindow, List(ForecastSeries.ForecastFrame)) -> Result((List(ReplayPrediction), a), String),
+    reversed: List((ForecastSeries.ForecastOrigin, List(ReplayError), a))
+  ): Result(List((ForecastSeries.ForecastOrigin, List(ReplayError), a)), String) do
+    match frames do
+      Nil -> Ok(List.reverse(reversed))
+      Cons(frame, rest) ->
+        let origin = frame.request.origin
+        let? (predictions, metadata) = predict((frame.request, available_training(prior, origin.cutoff)))
+        let? errors = score(frame, predictions)
+        replay(rest, Cons(frame, prior), predict, Cons((origin, errors, metadata), reversed))
+    end
+  end
+
+  doc """
+  Replay any model callback in cutoff order. The callback receives the request
+  and available training outcomes. Its metadata is returned with each fold.
+  """
+  fn run(
+    frames: List(ForecastSeries.ForecastFrame), training: List(ForecastSeries.ForecastFrame),
+    predict: (ForecastSeries.ForecastWindow, List(ForecastSeries.ForecastFrame)) -> Result((List(ReplayPrediction), a), String)
+  ): Result(List((ForecastSeries.ForecastOrigin, List(ReplayError), a)), String) do
+    let cutoffs = Set.from_list(List.map(frames, fn frame -> frame.request.origin.cutoff), Map.int_cmp)
+    if Set.size(cutoffs) != List.length(frames) do Err("Replay needs distinct evaluation cutoffs") else
+      let ordered = List.sort_by(frames, fn (a, b) -> a.request.origin.cutoff < b.request.origin.cutoff)
+      replay(ordered, training, predict, [])
+    end
+  end
+
+  pfn mean(values: List(Float)): Float do
+    let scale = List.fold_left(values, 0.0, Math.max_float)
+    if List.is_empty(values) do float_nan()
+    else if scale == 0.0 do 0.0
+    else
+      let sum = List.fold_left(values, 0.0, fn (total, value) -> total +. value /. scale)
+      sum /. int_to_float(List.length(values)) *. scale
+    end end
+  end
+
+  doc """Aggregate point and interval errors. NaN marks unavailable metrics."""
+  fn summarize(errors: List(ReplayError)): ReplayMetrics do
+    let intervals = List.filter(errors, fn row -> ForecastSeries.finite(row.pinball))
+    let interval_count = List.length(intervals)
+    let count = List.length(List.filter(intervals, fn row -> row.covered))
+    {scored: List.length(errors), mae: mean(List.map(errors, fn row -> row.error)),
+     probabilistic_scored: interval_count,
+     pinball: mean(List.map(intervals, fn row -> row.pinball)),
+     coverage: if interval_count == 0 do float_nan() else int_to_float(count) /. int_to_float(interval_count) end,
+     width: mean(List.map(intervals, fn row -> row.width))}
+  end
+
+  doc """Find delivery-period values for a named external forecast at this cutoff."""
+  fn external_values(window: ForecastSeries.ForecastWindow, name: String): Result(List(Float), String) do
+    match List.find(window.covariates, fn values -> values.name == name) do
+      Some(values) -> Ok(List.drop(values.future, window.gap))
+      None -> Err("Unknown forecast covariate " ++ name)
+    end
+  end
+
+  pfn observed_errors(frame: ForecastSeries.ForecastFrame, name: String, cutoff: Int): List((Int, Float)) do
+    if frame.request.origin.cutoff >= cutoff do [] else
+      match external_values(frame.request, name) do
+        Err(_) -> []
+        Ok(reference) ->
+          List.filter_map(List.enumerate(List.zip(frame.targets, reference)), fn entry ->
+            let (lead, (actual, predicted)) = entry
+            let error = actual.value -. predicted
+            if actual.available_at <= cutoff && ForecastSeries.finite(error) do Some((lead, error)) else None end)
+      end
+    end
+  end
+
+  doc """
+  Fit an additive bias for each delivery lead using the median error of an
+  external forecast on earlier origins. Require three available errors for
+  each lead. Until then, use zero correction for that lead.
+  """
+  fn fit_bias(earlier: List(ForecastSeries.ForecastFrame), name: String,
+              cutoff: Int, horizon: Int): List(Float) do
+    let errors = List.concat(List.map(earlier, fn frame -> observed_errors(frame, name, cutoff)))
+    let by_lead = List.fold_left(errors, Map.empty(), fn (groups, entry) ->
+      let (lead, error) = entry
+      let values = Option.unwrap_or(Map.get(groups, lead, Map.int_cmp), [])
+      Map.insert(groups, lead, Cons(error, values), Map.int_cmp))
+    List.map(List.range(0, horizon), fn lead ->
+      let values = Option.unwrap_or(Map.get(by_lead, lead, Map.int_cmp), [])
+      let count = List.length(values)
+      if count < 3 do 0.0 else
+        let ordered = List.sort_by(values, fn (a, b) -> a < b)
+        let low = Option.unwrap_or(List.nth_opt(ordered, (count - 1) / 2), 0.0)
+        let high = Option.unwrap_or(List.nth_opt(ordered, count / 2), 0.0)
+        low /. 2.0 +. high /. 2.0
+      end)
+  end
+end

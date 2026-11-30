@@ -1,0 +1,99 @@
+-- Forecast a daily `ds,y` CSV with Chronos-2 Small and print the P10, P50
+-- and P90 for each future day as JSON:
+--
+--   forge --offline run --compiled examples/forecast_chronos_csv.march -- \
+--     daily.csv 60 > forecast.json
+--
+-- Missing days in the CSV become missing steps. The model is read from the
+-- pinned reference snapshot under .models/forecast/reference/ (see the
+-- forecasting section of the README to fetch it).
+mod ForecastChronosCsv do
+  needs IO.Console
+  needs IO.FileRead
+  needs IO.Foreign
+  needs IO.Process
+  import Chronos2
+
+  pfn observation(row: List(String)): Option(Forecast.Observation) do
+    match row do
+      [date, value] ->
+        match (DateTime.parse(String.trim(date)), String.to_float(String.trim(value))) do
+          (Ok(dt), Ok(amount)) -> Some({day: DateTime.to_timestamp(dt) / 86400, value: amount})
+          _ -> None
+        end
+      _ -> None
+    end
+  end
+
+  pfn read_csv(path: String): Result(List(Forecast.Observation), String) do
+    let? read = Result.map_err(Csv.read_csv(path), Authority.describe)
+    match read do
+      Ok(Cons(_, rows)) ->
+        let obs = List.sort_by(List.filter_map(rows, observation), fn (a, b) -> a.day < b.day)
+        if List.is_empty(obs) do Err(path ++ " has no ds,y rows") else Ok(obs) end
+      _ -> Err("Could not read " ++ path)
+    end
+  end
+
+  -- Values on a daily grid from `d` to `last`, NaN where a day is missing.
+  -- A top-level function, so its self tail call compiles to a loop: as a
+  -- nested closure it recursed once per day and overflowed the stack on a
+  -- few thousand days.
+  pfn grid_from(rest: List(Forecast.Observation), d: Int, last: Int, acc: List(Float)): List(Float) do
+    if d > last do List.reverse(acc)
+    else
+      match rest do
+        Cons(o, tail) when o.day < d -> grid_from(tail, d, last, acc)
+        Cons(o, tail) when o.day == d -> grid_from(tail, d + 1, last, Cons(o.value, acc))
+        _ -> grid_from(rest, d + 1, last, Cons(float_nan(), acc))
+      end
+    end
+  end
+
+  pfn daily_grid(obs: List(Forecast.Observation), day: Int, last: Int): List(Float) do
+    grid_from(obs, day, last, [])
+  end
+
+  pfn iso(day: Int): String do
+    DateTime.format(DateTime.from_timestamp(day * 86400), "%Y-%m-%d")
+  end
+
+  fn run(path: String, horizon: Int): Result(String, String) do
+    let? obs = read_csv(path)
+    let first = match obs do Cons(o, _) -> o.day | Nil -> 0 end
+    let last = match List.reverse(obs) do Cons(o, _) -> o.day | Nil -> 0 end
+    let? model = Chronos2.load(".models/forecast/reference/chronos-2-small")
+    let? quantiles = Chronos2.predict(model,
+      {history: daily_grid(obs, first, last), horizon: horizon, covariates: []})
+    let rows = List.map(List.enumerate(quantiles), fn entry ->
+      let (i, q) = entry
+      Json.encode_object([
+        ("ds", Json.encode_string(iso(last + 1 + i))),
+        ("p10", Json.encode_number(q.p10)),
+        ("p50", Json.encode_number(q.p50)),
+        ("p90", Json.encode_number(q.p90))
+      ]))
+    Ok(Json.to_string(Json.encode_object([
+      ("model", Json.encode_string("autogluon/chronos-2-small")),
+      ("source", Json.encode_string(path)),
+      ("forecast", Json.encode_array(rows))
+    ])))
+  end
+
+  fn main(): Unit do
+    let result = match List.drop(Authority.must(System.argv()), 1) do
+      [path, h] ->
+        match String.to_int(h) do
+          Ok(horizon) when horizon >= 1 && horizon <= 1024 -> run(path, horizon)
+          _ -> Err("The horizon must be a whole number of days from 1 to 1024")
+        end
+      _ -> Err("Usage: forge run --compiled examples/forecast_chronos_csv.march -- SERIES.csv HORIZON")
+    end
+    match result do
+      Ok(json) -> Authority.must(IO.puts(json))
+      Err(message) ->
+        Authority.must(IO.warn(message))
+        Authority.must(System.exit(1))
+    end
+  end
+end

@@ -1,0 +1,137 @@
+mod ForecastBacktestTest do
+  import Forecast
+  import ForecastBacktest
+
+  pfn require_ok(result: Result(a, String)): a do
+    match result do
+      Ok(value) -> value
+      Err(message) -> panic(message)
+    end
+  end
+
+  pfn line(count: Int): List(Forecast.Observation) do
+    List.map(List.range(0, count), fn day -> {day: day, value: int_to_float(day)})
+  end
+
+  test "backtest reserves later values and scores forecasts by lead" do
+    let options = {horizon: 2, max_origins: 2, stride: 2, minimum_history: 2}
+    let report = require_ok(ForecastBacktest.evaluate(List.reverse(line(30)),
+      [ForecastBacktest.LastValue, ForecastBacktest.SeasonalNaive(7)], options))
+    assert report.cutoffs == [25, 27]
+    match report.models do
+      [last, seasonal] ->
+        assert last.score.scored == 4 && last.score.mae == Some(1.5)
+        assert List.map(last.by_lead, fn row -> row.score.mae) == [Some(1.0), Some(2.0)]
+        assert List.map(last.forecast, fn row -> row.day) == [30, 31]
+        assert List.map(last.forecast, fn row -> row.value) == [29.0, 29.0]
+        assert List.all(last.forecast, fn row -> Option.is_none(row.interval))
+        assert seasonal.score.mae == Some(7.0)
+        assert List.map(seasonal.forecast, fn row -> row.value) == [23.0, 24.0]
+      _ -> assert false
+    end
+  end
+
+  test "intervals use errors by lead and reserve the newest fold for coverage" do
+    let options = {horizon: 2, max_origins: 6, stride: 2, minimum_history: 2}
+    let report = require_ok(ForecastBacktest.evaluate(line(30), [ForecastBacktest.LastValue], options))
+    match report.models do
+      [model] ->
+        let check = model.interval_check
+        match List.filter_map(model.forecast, fn row -> row.interval) do
+          [one, two] ->
+            assert one.lower == 28.0 && one.upper == 30.0 && one.samples == 6
+            assert two.lower == 27.0 && two.upper == 31.0 && two.samples == 6
+          _ -> assert false
+        end
+        assert check.scored == 2 && check.covered == 2
+        assert check.mean_width == Some(3.0)
+      _ -> assert false
+    end
+  end
+
+  test "an overlapping window calibrates only on targets known by its cutoff" do
+    let options = {horizon: 3, max_origins: 5, stride: 1, minimum_history: 2}
+    let report = require_ok(ForecastBacktest.evaluate(line(30), [ForecastBacktest.LastValue], options))
+    match report.models do
+      [model] ->
+        assert model.interval_check.scored == 1
+        assert model.interval_check.covered == 1
+        assert model.interval_check.mean_width == Some(2.0)
+      _ -> assert false
+    end
+  end
+
+  test "skips missing targets and uses the last value for an unobserved seasonal phase" do
+    let options = {horizon: 2, max_origins: 2, stride: 2, minimum_history: 2}
+    let sparse = [{day: -8, value: 5.0}, {day: -4, value: 9.0}, {day: -1, value: 13.0}]
+    let report = require_ok(ForecastBacktest.evaluate(sparse,
+      [ForecastBacktest.SeasonalNaive(7), ForecastBacktest.ExponentialSmoothing(1.0)], options))
+    assert report.cutoffs == [-3]
+    match report.models do
+      [seasonal, smooth] ->
+        assert seasonal.score.scored == 1
+        assert List.map(seasonal.by_lead, fn row -> row.score.scored) == [0, 1]
+        assert List.map(seasonal.forecast, fn row -> row.value) == [13.0, 13.0]
+        assert List.map(smooth.forecast, fn row -> row.value) == [13.0, 13.0]
+      _ -> assert false
+    end
+  end
+
+  test "an exponential level fit gives recent observations more weight" do
+    let options = {horizon: 2, max_origins: 1, stride: 2, minimum_history: 2}
+    let rows = [{day: 0, value: 10.0}, {day: 1, value: 22.0}, {day: 3, value: 18.0}]
+    let report = require_ok(ForecastBacktest.evaluate(rows, [ForecastBacktest.ExponentialSmoothing(0.5)], options))
+    match report.models do
+      [model] -> assert List.map(model.forecast, fn row -> row.value) == [17.0, 17.0]
+      _ -> assert false
+    end
+  end
+
+  test "backtest finds older eligible windows across gaps" do
+    let options = {horizon: 2, max_origins: 2, stride: 2, minimum_history: 2}
+    let rows = List.map([0, 1, 5, 9, 20], fn day -> {day: day, value: int_to_float(day)})
+    let report = require_ok(ForecastBacktest.evaluate(rows, [ForecastBacktest.LastValue], options))
+    assert report.cutoffs == [8, 18]
+  end
+
+  test "averages large finite errors without overflow" do
+    let options = {horizon: 3, max_origins: 1, stride: 3, minimum_history: 2}
+    let largest = 1.7976931348623157e308
+    let observations = List.map(List.range(0, 5), fn day ->
+      {day: day, value: if day < 2 do 0.0 else largest end})
+    let report = require_ok(ForecastBacktest.evaluate(observations, [ForecastBacktest.LastValue], options))
+    match report.models do
+      [model] -> assert model.score.mae == Some(largest)
+      _ -> assert false
+    end
+  end
+
+  test "averages interval radii before converting to width" do
+    let options = {horizon: 2, max_origins: 6, stride: 2, minimum_history: 2}
+    let magnitude = 1.4e308
+    let observations = List.map(List.range(0, 14), fn day ->
+      {day: day, value: if day > 0 && day % 2 == 0 do magnitude else 0.0 end})
+    let report = require_ok(ForecastBacktest.evaluate(observations, [ForecastBacktest.LastValue], options))
+    match report.models do
+      [model] -> assert model.interval_check.mean_width == Some(magnitude)
+      _ -> assert false
+    end
+  end
+
+  test "validates requests and still forecasts short series without a scored fold" do
+    let options = {horizon: 2, max_origins: 2, stride: 2, minimum_history: 2}
+    let methods = [ForecastBacktest.LastValue]
+    assert Result.is_err(ForecastBacktest.evaluate(line(10), methods, {options with stride: 0}))
+    assert Result.is_err(ForecastBacktest.evaluate(line(10), [ForecastBacktest.SeasonalNaive(0)], options))
+    assert Result.is_err(ForecastBacktest.evaluate(line(10), [ForecastBacktest.ExponentialSmoothing(float_nan())], options))
+    assert Result.is_err(ForecastBacktest.evaluate(line(10), [], options))
+    assert Result.is_err(ForecastBacktest.evaluate([{day: 1, value: 0.0}, {day: 1, value: 1.0}], methods, options))
+    assert Result.is_err(ForecastBacktest.evaluate([{day: 2932894, value: 0.0}, {day: 2932896, value: 1.0}], methods, options))
+    let report = require_ok(ForecastBacktest.evaluate(line(2), methods, options))
+    assert report.cutoffs == []
+    match report.models do
+      [model] -> assert model.score.scored == 0 && model.score.mae == None
+      _ -> assert false
+    end
+  end
+end
