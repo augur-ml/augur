@@ -22,7 +22,7 @@ def main():
             parser.error(f"{model_dir / asset} is missing")
 
     example = Path(__file__).resolve().parent.parent / "examples" / "embed.march"
-    with tempfile.TemporaryDirectory(prefix="march-ml-consumer-") as directory:
+    with tempfile.TemporaryDirectory(prefix="augur-consumer-") as directory:
         project = Path(directory) / "online"
         (project / "lib").mkdir(parents=True)
         (project / "forge.toml").write_text(
@@ -43,9 +43,10 @@ dependencies = ["augur", "blas"]
         subprocess.run(["forge", "deps"], cwd=project, check=True)
         with (project / "forge.lock").open("rb") as file:
             packages = {entry["name"]: entry for entry in tomllib.load(file)["package"]}
-        for name in ("augur", "tensor_cpu", "blas"):
-            if name not in packages or not packages[name].get("commit"):
-                raise RuntimeError(f"forge.lock did not pin a Git commit for {name}")
+        for name in ("augur", "tensor-cpu", "blas"):
+            entry = packages.get(name, {})
+            if not (entry.get("commit") or entry.get("checksum")):
+                raise RuntimeError(f"forge.lock did not pin {name} to a commit or checksum")
 
         subprocess.run(["forge", "build", "--locked"], cwd=project, check=True)
         offline = Path(directory) / "offline"

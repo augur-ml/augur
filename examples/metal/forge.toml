@@ -5,7 +5,7 @@ type = "app"
 
 [deps]
 augur = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
-tensor_metal = { path = "../../../tensor_metal", grant = ["IO.Foreign"] }
+tensor-metal = { registry = "forge", version = "0.1.1", grant = ["IO.Foreign"] }
 
 [ffi]
-dependencies = ["augur", "blas", "tensor_metal"]
+dependencies = ["augur", "blas", "tensor-metal"]

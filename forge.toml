@@ -1,18 +1,18 @@
 [package]
 name = "augur"
-version = "0.2.0"
+version = "0.2.1"
 type = "lib"
 entrypoint = "lib/minilm.march"
 description = "CPU inference for Hugging Face models in March"
 license = "MIT"
 
 [deps]
-blas = { git = "https://github.com/augur-ml/blas.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
-tensor_cpu = { git = "https://github.com/augur-ml/tensor_cpu.git", tag = "v0.1.1", grant = ["IO.Foreign"] }
-image_codec = { git = "https://github.com/augur-ml/image_codec.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.Foreign"] }
+blas = { registry = "forge", version = "0.1.0", grant = ["IO.Foreign"] }
+tensor-cpu = { registry = "forge", version = "0.1.2", grant = ["IO.Foreign"] }
+image-codec = { registry = "forge", version = "0.1.1", grant = ["IO.FileRead", "IO.Foreign"] }
 
 [[ffi]]
-dependencies = ["blas", "image_codec"]
+dependencies = ["blas", "image-codec"]
 sources = ["native/safe_tensors.c", "native/checkpoint.c", "native/bert_encoder.c", "native/encoder_grad.c", "native/decoder_cpu.c", "native/gguf.c", "native/forecast_attention.c"]
 
 [[ffi.rust]]
