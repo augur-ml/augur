@@ -24,7 +24,7 @@ jobs:
             llama_platform: ubuntu-arm64
             llama_sha256: 13e2fe162d17bb3507a3fd9ad997c10110134266b9b6ed8032505747c5c69695
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -46,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libopenblas-dev libssl-dev libbrotli-dev libzstd-dev llvm-dev z3 libgomp1
+          sudo apt-get install -y clang libopenblas-dev libssl-dev libbrotli-dev libzstd-dev llvm-dev libgomp1 cmake
           # The compiler needs libblake3, which Ubuntu 24.04 does not package.
           # Build the portable C sources vendored at the selected March ref.
           cd runtime/third_party/blake3
@@ -58,7 +58,29 @@ jobs:
 
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install blake3 brotli zstd llvm z3
+        run: brew install blake3 brotli zstd llvm
+
+      # The refinement checker must use the z3 the March ref pins (z3.version).
+      # Ubuntu's apt z3 is 4.8.12 and fails to prove lemmas the pinned one proves.
+      - name: Restore the pinned z3
+        id: z3-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/march-z3
+          key: z3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('z3.version', 'scripts/install-z3.sh') }}
+
+      - name: Build the pinned z3 (cache miss only) and put it on PATH
+        run: |
+          scripts/install-z3.sh "$HOME/.cache/march-z3"
+          "$HOME/.cache/march-z3/z3" --version
+          printf '%s\n' "$HOME/.cache/march-z3" >> "$GITHUB_PATH"
+
+      - name: Save the pinned z3
+        if: steps.z3-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/march-z3
+          key: ${{ steps.z3-cache.outputs.cache-primary-key }}
 
       - name: Build March and Forge
         run: |
