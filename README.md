@@ -82,12 +82,12 @@ under `[deps]`. Keep the native provider opt-ins in the app manifest.
 - The optional `tensor_metal` package provides Apple GPU matrix multiplication
   for applications that select it. The CPU backend is the default.
 
-An application using `HuggingFace` can grant the needed capabilities on its
-path dependency and opt in to the native providers:
+An application using `HuggingFace` grants the needed capabilities on the
+dependency and opts in to the native providers:
 
 ```toml
 [deps]
-march_ml = { path = "../march_ml", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
+march_ml = { git = "https://github.com/march-language/march_ml.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
 
 [ffi]
 dependencies = ["march_ml", "blas", "image_codec"]

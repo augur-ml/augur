@@ -4,10 +4,12 @@ version = "0.1.0"
 type = "lib"
 entrypoint = "lib/minilm.march"
 description = "CPU inference for Hugging Face models in March"
+license = "MIT"
 
 [deps]
-tensor_cpu = { path = "../tensor_cpu", grant = ["IO.Foreign"] }
-image_codec = { path = "../image_codec", grant = ["IO.FileRead", "IO.Foreign"] }
+blas = { git = "https://github.com/march-language/blas.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
+tensor_cpu = { git = "https://github.com/march-language/tensor_cpu.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
+image_codec = { git = "https://github.com/march-language/image_codec.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.Foreign"] }
 
 [[ffi]]
 dependencies = ["blas", "image_codec"]
