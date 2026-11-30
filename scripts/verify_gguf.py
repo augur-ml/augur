@@ -10,6 +10,36 @@ import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+# Greedy decoding can legitimately part ways where the reference's top two
+# tokens are almost tied: llama.cpp quantizes activations and uses its own SIMD
+# kernels, so the order of a near tie depends on the CPU (measured: " blue"
+# -1.0037 vs " green" -1.0087 for Q4_0 "Name three colors.", picked differently
+# by the same llama.cpp build on two arm64 machines). A divergence passes only
+# if the March token is in the reference's top two at that step and within
+# this many nats of its first choice; comparison stops there, because the two
+# continuations condition on different text.
+TIE_NATS = 0.05
+
+
+def first_divergence(got, reference):
+    for index, (a, b) in enumerate(zip(got, reference)):
+        if a != b:
+            return index
+    return None if len(got) == len(reference) else min(len(got), len(reference))
+
+
+def check_tie(prompt, index, got, reference, probabilities):
+    if index >= len(got) or index >= len(reference) or index >= len(probabilities):
+        raise AssertionError((prompt, "lengths differ", got, reference))
+    top = {entry["id"]: entry["logprob"] for entry in probabilities[index]["top_logprobs"]}
+    chosen = reference[index]
+    if got[index] not in top or chosen not in top:
+        raise AssertionError((prompt, index, got, reference, top))
+    gap = top[chosen] - top[got[index]]
+    if gap > TIE_NATS:
+        raise AssertionError((prompt, index, f"gap {gap:.4f} nats", got, reference, top))
+    return gap
+
 
 def check_checkpoint(server, command, project, weights, tokenizer):
     with socket.socket() as listener:
@@ -58,6 +88,8 @@ def check_checkpoint(server, command, project, weights, tokenizer):
                     "temperature": 0,
                     "return_tokens": True,
                     "cache_prompt": False,
+                    "n_probs": 2,
+                    "post_sampling_probs": False,
                 }
                 request = Request(
                     base + "/completion",
@@ -69,9 +101,15 @@ def check_checkpoint(server, command, project, weights, tokenizer):
                 reference_tokens = expected["tokens"]
                 if reference_tokens and reference_tokens[-1] in (151643, 151645):
                     reference_tokens = reference_tokens[:-1]
-                assert got["token_ids"] == reference_tokens, (prompt, got["token_ids"], reference_tokens)
-                assert got["text"] == expected["content"], (prompt, got["text"], expected["content"])
-                print(f"{weights.name}, {prompt!r}: {len(got['token_ids'])} matching generated IDs")
+                index = first_divergence(got["token_ids"], reference_tokens)
+                if index is None:
+                    assert got["text"] == expected["content"], (prompt, got["text"], expected["content"])
+                    print(f"{weights.name}, {prompt!r}: {len(got['token_ids'])} matching generated IDs")
+                else:
+                    gap = check_tie(prompt, index, got["token_ids"], reference_tokens,
+                                    expected["completion_probabilities"])
+                    print(f"{weights.name}, {prompt!r}: {index} matching generated IDs, then a "
+                          f"near tie ({gap:.4f} nats) in the reference's top two")
         finally:
             if reference.poll() is None:
                 reference.terminate()

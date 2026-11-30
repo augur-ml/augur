@@ -30,7 +30,9 @@ SafeTensors decoder checks compare prompt IDs, generated IDs, and decoded text
 with Transformers/PyTorch. The DistilBERT check compares token IDs, logits,
 labels, and scores. The reranker check compares passage order and relevance
 logits. The GGUF check compares generated IDs and text with a local, CPU-only
-`llama-server` process.
+`llama-server` process. Where llama.cpp's top two tokens are within 0.05 nats,
+its choice depends on the CPU, so a divergence there passes when the March
+token is the other of the two; the comparison stops at that token.
 
 ```sh
 uv run --python 3.11 scripts/verify_minilm.py .models/all-MiniLM-L6-v2
