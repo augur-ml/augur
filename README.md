@@ -251,12 +251,14 @@ Select **Restart & Run All** to run every cell.
 
 - [Live forecast](examples/scroll/forecast_live.scrollmd) loads the pinned
   daily page-view series, shows it as a table, and forecasts it with the
-  model and horizon you pick: the weekly baseline and the additive model run
-  in the notebook, and Chronos-2 Small reads a forecast made by
-  `examples/forecast_chronos_csv.march` (Chronos passes FP32 arrays to BLAS,
-  which notebook cells cannot do yet). The chart shows history, the median
-  and an 80% interval; a table backtests the baselines on rolling windows.
-  Changing the model redraws the chart without re-running the backtest.
+  model and horizon you pick. The chart shows history, the median and an 80%
+  interval; a table backtests the baselines on rolling windows. Changing the
+  model redraws the chart without re-running the backtest. Chronos-2 Small
+  forecasts live when cells are compiled: set `MARCH_REPL_INTERP=0` in
+  Scroll's **Env** and select **Restart & Run All** (this needs a March with
+  march-language/march#1367). In the interpreter, Chronos cannot pass its
+  FP32 weights to BLAS, so the notebook reads the forecast that
+  `examples/forecast_chronos_csv.march` made instead.
 
   ```sh
   forge notebook serve examples/scroll/forecast_live.scrollmd

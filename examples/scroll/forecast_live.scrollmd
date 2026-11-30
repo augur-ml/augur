@@ -15,6 +15,7 @@ import ScrollChart
 import ScrollInput
 import Forecast
 import ForecastBacktest
+import Chronos2
 
 mod LiveData do
   needs IO.FileRead
@@ -60,10 +61,12 @@ The raw data. Sort by a column or filter the rows.
 ScrollTable.csv(data_path)
 ```
 
-Chronos-2 Small runs natively in March, compiled: it hands its weights to
-BLAS as FP32 arrays, which notebook cells (run by the interpreter) cannot do
-yet. This notebook reads a forecast made by the compiled example; regenerate
-it after changing the data with
+Chronos-2 Small runs natively in March and hands its weights to BLAS as
+FP32 arrays, which only compiled cells can do. Scroll runs cells in the
+interpreter unless **Env** sets `MARCH_REPL_INTERP=0` (then **Restart & Run
+All**). With compiled cells this notebook loads Chronos and forecasts live;
+in the interpreter it reads the forecast the compiled example made. Refresh
+that file after changing the data with
 
 ```
 forge --offline run --compiled examples/forecast_chronos_csv.march -- \
@@ -111,10 +114,19 @@ mod ChronosFile do
   end
 end
 
+let compiled_cells = match System.env("MARCH_REPL_INTERP") do
+  Ok(Some("1")) -> false
+  _ -> true
+end
+let chronos = if compiled_cells do Chronos2.load(".models/forecast/reference/chronos-2-small")
+  else Err("cells run in the interpreter") end
 let chronos_forecast = ChronosFile.read(".models/forecast/live/peyton-chronos-60.json")
-match chronos_forecast do
-  Ok(rows) -> println("Chronos-2 Small forecast: " ++ to_string(List.length(rows)) ++ " days")
-  Err(reason) -> println(reason)
+match chronos do
+  Ok(_) -> println("Chronos-2 Small loaded: forecasts run live")
+  Err(reason) -> match chronos_forecast do
+    Ok(rows) -> println("Chronos-2 Small: using the precomputed " ++ to_string(List.length(rows)) ++ "-day forecast (" ++ reason ++ ")")
+    Err(missing) -> println(missing)
+  end
 end
 ```
 
@@ -146,15 +158,50 @@ mod LiveForecast do
     end
   end
 
-  fn chronos(rows: Result(List((String, Float, Float, Float)), String),
-             horizon: Int): Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+  fn precomputed(rows: Result(List((String, Float, Float, Float)), String),
+                 horizon: Int): Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
     let? all = rows
     Ok(List.map(List.take(all, horizon), fn r ->
       let (date, p10, p50, p90) = r
       {date: date, mid: p50, low: p10, high: p90}))
   end
 
-  fn run(choice: String, chronos_rows: Result(List((String, Float, Float, Float)), String),
+  -- Observations (sorted by day) on a daily grid from `d` to `last`, NaN
+  -- where a day is missing.
+  pfn grid_from(rest: List(Forecast.Observation), d: Int, last: Int, acc: List(Float)): List(Float) do
+    if d > last do List.reverse(acc)
+    else
+      match rest do
+        Cons(o, tail) when o.day < d -> grid_from(tail, d, last, acc)
+        Cons(o, tail) when o.day == d -> grid_from(tail, d + 1, last, Cons(o.value, acc))
+        _ -> grid_from(rest, d + 1, last, Cons(float_nan(), acc))
+      end
+    end
+  end
+
+  -- Chronos-2 Small's P10, P50 and P90 for the days after the data.
+  fn live(model: Chronos2.ChronosModel, observations: List(Forecast.Observation),
+          horizon: Int): Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+    let first = List.fold_left(observations, 2147483647, fn (m, o) -> if o.day < m do o.day else m end)
+    let last = List.fold_left(observations, 0, fn (m, o) -> if o.day > m do o.day else m end)
+    let? quantiles = Chronos2.predict(model,
+      {history: grid_from(observations, first, last, []), horizon: horizon, covariates: []})
+    Ok(List.map(List.enumerate(quantiles), fn entry ->
+      let (i, q) = entry
+      {date: LiveData.iso(last + 1 + i), mid: q.p50, low: q.p10, high: q.p90}))
+  end
+
+  fn chronos(loaded: Result(Chronos2.ChronosModel, String), rows: Result(List((String, Float, Float, Float)), String),
+             observations: List(Forecast.Observation), horizon: Int)
+      : Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
+    match loaded do
+      Ok(model) -> live(model, observations, horizon)
+      Err(_) -> precomputed(rows, horizon)
+    end
+  end
+
+  fn run(choice: String, loaded: Result(Chronos2.ChronosModel, String),
+         chronos_rows: Result(List((String, Float, Float, Float)), String),
          observations: List(Forecast.Observation), horizon: Int)
       : Result(List({date: String, mid: Float, low: Float, high: Float}), String) do
     if choice == "Weekly naive" do baseline(ForecastBacktest.SeasonalNaive(7), observations, horizon, 12)
@@ -165,7 +212,7 @@ mod LiveForecast do
       let last = List.fold_left(observations, 0, fn (m, o) -> if o.day > m do o.day else m end)
       let recent = List.filter(observations, fn o -> o.day > last - 730)
       baseline(ForecastBacktest.Additive, recent, horizon, 4)
-    else chronos(chronos_rows, horizon)
+    else chronos(loaded, chronos_rows, observations, horizon)
     end end
   end
 
@@ -187,8 +234,12 @@ mod LiveForecast do
   end
 end
 
-let title = if model == "Chronos-2 Small" do "Chronos-2 Small forecast (precomputed)" else model ++ " forecast" end
-match LiveForecast.run(model, chronos_forecast, observations, horizon) do
+let title = if model != "Chronos-2 Small" do model ++ " forecast"
+  else match chronos do
+    Ok(_) -> "Chronos-2 Small forecast"
+    Err(_) -> "Chronos-2 Small forecast (precomputed)"
+  end end
+match LiveForecast.run(model, chronos, chronos_forecast, observations, horizon) do
   Ok(steps) -> ScrollChart.show(LiveForecast.chart(title, steps, observations, last_day, shown_history))
   Err(reason) ->
     let _ = println("Forecast failed: " ++ reason)
