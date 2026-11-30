@@ -6,14 +6,14 @@ mod HfTokenizer do
   resource Tokenizer
 
   -- IDs cross the interpreter FFI as comma-separated strings, with a pipe between lists for pairs.
-  extern "march_ml_tokenizer" : Cap(IO.Foreign) do
-    fn tokenizer_load(data : String, max_tokens : Int) : Result(Tokenizer, String) = "march_ml_tokenizer_load"
-    fn tokenizer_load_bert_vocab(data : String, max_tokens : Int) : Result(Tokenizer, String) = "march_ml_tokenizer_load_bert_vocab"
-    fn tokenizer_load_raw(data : String) : Result(Tokenizer, String) = "march_ml_tokenizer_load_raw"
-    fn tokenizer_encode(tokenizer : Tokenizer, text : String) : Result(String, String) = "march_ml_tokenizer_encode"
-    fn tokenizer_encode_pair(tokenizer : Tokenizer, first : String, second : String) : Result(String, String) = "march_ml_tokenizer_encode_pair"
-    fn tokenizer_encode_raw(tokenizer : Tokenizer, text : String) : Result(String, String) = "march_ml_tokenizer_encode_raw"
-    fn tokenizer_decode(tokenizer : Tokenizer, ids : String) : Result(String, String) = "march_ml_tokenizer_decode"
+  extern "augur_tokenizer" : Cap(IO.Foreign) do
+    fn tokenizer_load(data : String, max_tokens : Int) : Result(Tokenizer, String) = "augur_tokenizer_load"
+    fn tokenizer_load_bert_vocab(data : String, max_tokens : Int) : Result(Tokenizer, String) = "augur_tokenizer_load_bert_vocab"
+    fn tokenizer_load_raw(data : String) : Result(Tokenizer, String) = "augur_tokenizer_load_raw"
+    fn tokenizer_encode(tokenizer : Tokenizer, text : String) : Result(String, String) = "augur_tokenizer_encode"
+    fn tokenizer_encode_pair(tokenizer : Tokenizer, first : String, second : String) : Result(String, String) = "augur_tokenizer_encode_pair"
+    fn tokenizer_encode_raw(tokenizer : Tokenizer, text : String) : Result(String, String) = "augur_tokenizer_encode_raw"
+    fn tokenizer_decode(tokenizer : Tokenizer, ids : String) : Result(String, String) = "augur_tokenizer_decode"
   end
 
   pfn read_tokenizer(path : String) : Result(String, String) do

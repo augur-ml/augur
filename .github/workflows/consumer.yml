@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       package_tag:
-        description: March ML release tag
+        description: Augur release tag
         required: true
         type: string
       march_ref:

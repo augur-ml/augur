@@ -55,7 +55,7 @@ static march_value return_gradients(gradient_arrays *arrays) {
     return march_ok(march_make_variant(0, 3, arrays->values));
 }
 
-march_value march_ml_gelu_with_gradient(march_value x_value, march_value upstream_value) {
+march_value augur_gelu_with_gradient(march_value x_value, march_value upstream_value) {
     const double inv_sqrt2 = 0.7071067811865475;
     const double inv_sqrt2pi = 0.3989422804014327;
     march_f32_slice x = march_f32_arr_borrow(x_value);
@@ -87,7 +87,7 @@ march_value march_ml_gelu_with_gradient(march_value x_value, march_value upstrea
     return march_ok(result);
 }
 
-march_value march_ml_encoder_layer_norm_backward(march_value x_value, march_value scale_value,
+march_value augur_encoder_layer_norm_backward(march_value x_value, march_value scale_value,
                                                  march_value upstream_value) {
     march_f32_slice x = march_f32_arr_borrow(x_value);
     march_f32_slice scale = march_f32_arr_borrow(scale_value);
@@ -173,7 +173,7 @@ static int softmax_row(float *probabilities, int len) {
     return 1;
 }
 
-march_value march_ml_encoder_attention_backward(march_value q_value, march_value k_value, march_value v_value,
+march_value augur_encoder_attention_backward(march_value q_value, march_value k_value, march_value v_value,
                                                  int64_t hidden, int64_t heads, march_value upstream_value) {
     march_f32_slice q = march_f32_arr_borrow(q_value);
     march_f32_slice k = march_f32_arr_borrow(k_value);

@@ -362,7 +362,7 @@ static march_value encode_index(const Tensor *tensors, size_t count) {
     return march_ok(entries);
 }
 
-march_value march_ml_gguf_index(march_value contents) {
+march_value augur_gguf_index(march_value contents) {
     march_slice file = march_str_borrow(contents);
     if (file.len > MAX_MARCH_INT) return gguf_error("GGUF file exceeds the March byte range");
 
@@ -473,7 +473,7 @@ static void decode_q8_0(const uint8_t *data, float *out, size_t blocks) {
     }
 }
 
-march_value march_ml_gguf_decode(march_value contents, int64_t offset, int64_t count,
+march_value augur_gguf_decode(march_value contents, int64_t offset, int64_t count,
                                  int64_t dtype) {
     const GgmlType *type = ggml_type((uint64_t)dtype);
     if (!type) return gguf_error("unknown GGML tensor type");
@@ -545,7 +545,7 @@ static void decode_packed_tile(const PackedMatrix *matrix, int row, int col,
     }
 }
 
-march_value march_ml_gguf_matrix_matmul(march_value contents, int64_t offset, int64_t dtype,
+march_value augur_gguf_matrix_matmul(march_value contents, int64_t offset, int64_t dtype,
                                         int64_t rows, int64_t cols, march_value input_value) {
     PackedMatrix matrix;
     const char *error = packed_matrix(contents, offset, dtype, rows, cols, &matrix);
@@ -587,7 +587,7 @@ march_value march_ml_gguf_matrix_matmul(march_value contents, int64_t offset, in
     return march_ok(result);
 }
 
-march_value march_ml_gguf_matrix_gather(march_value contents, int64_t offset, int64_t dtype,
+march_value augur_gguf_matrix_gather(march_value contents, int64_t offset, int64_t dtype,
                                         int64_t rows, int64_t cols, march_value ids) {
     PackedMatrix matrix;
     const char *error = packed_matrix(contents, offset, dtype, rows, cols, &matrix);
@@ -613,7 +613,7 @@ march_value march_ml_gguf_matrix_gather(march_value contents, int64_t offset, in
     return march_ok(result);
 }
 
-march_value march_ml_gguf_matrix_argmax(march_value contents, int64_t offset, int64_t dtype,
+march_value augur_gguf_matrix_argmax(march_value contents, int64_t offset, int64_t dtype,
                                         int64_t rows, int64_t cols, march_value input_value) {
     PackedMatrix matrix;
     const char *error = packed_matrix(contents, offset, dtype, rows, cols, &matrix);

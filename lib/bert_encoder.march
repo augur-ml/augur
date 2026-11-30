@@ -29,10 +29,10 @@ mod BertEncoder do
     max_tokens: Int
   }
 
-  extern "march_ml" : Cap(Ffi) do
+  extern "augur" : Cap(Ffi) do
     fn embeddings_native(ids: List(Int), segment_ids: List(Int), words: NativeF32Arr, positions: NativeF32Arr,
                          token_types: Option(NativeF32Arr), hidden: Int): Result(NativeF32Arr, String)
-      = "march_ml_encoder_embeddings"
+      = "augur_encoder_embeddings"
   end
 
   fn read_linear(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),

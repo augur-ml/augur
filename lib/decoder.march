@@ -80,17 +80,17 @@ mod Decoder do
     layers: List(Layer)
   })
 
-  extern "march_ml_decoder" : Cap(Ffi) do
+  extern "augur_decoder" : Cap(Ffi) do
     fn decoder_gather_native(ids: List(Int), weights: NativeF32Arr, width: Int): Result(NativeF32Arr, String)
-      = "march_ml_decoder_gather"
+      = "augur_decoder_gather"
     fn decoder_rope_native(x: NativeF32Arr, width: Int, position: Int, theta: Float, head_width: Int): Result(NativeF32Arr, String)
-      = "march_ml_decoder_rope"
+      = "augur_decoder_rope"
     fn decoder_append_cache_native(cache: Option(NativeF32Arr), rows: NativeF32Arr, width: Int): Result(NativeF32Arr, String)
-      = "march_ml_decoder_append"
+      = "augur_decoder_append"
     fn decoder_swiglu_native(gate: NativeF32Arr, up: NativeF32Arr): Result(NativeF32Arr, String)
-      = "march_ml_decoder_swiglu"
+      = "augur_decoder_swiglu"
     blocking fn decoder_argmax_native(x: NativeF32Arr, embedding: NativeF32Arr, width: Int): Result(Int, String)
-      = "march_ml_decoder_argmax"
+      = "augur_decoder_argmax"
   end
 
   pfn read_weights(archive: Weights, safe: String, gguf: String, shape: List(Int)): Result(NativeF32Arr, String) do

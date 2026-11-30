@@ -14,11 +14,11 @@ shape gets a graph cached in memory for the life of the model.
 
 ## Run the benchmark
 
-From the March ML project root, prepare the archived datasets and the
+From the Augur project root, prepare the archived datasets and the
 pinned checkpoint using the existing workflows.
 
 ```sh
-checkpoint=$(forge march_ml.hf autogluon/chronos-2-small --fetch-only)
+checkpoint=$(forge augur.hf autogluon/chronos-2-small --fetch-only)
 uv run --python 3.11 scripts/replay_forecasts.py --fetch
 python3 examples/forecast_metal/prepare.py --output .march/chronos-metal.json
 (cd examples/forecast_metal && forge --offline build --release)

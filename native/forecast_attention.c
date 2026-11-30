@@ -110,7 +110,7 @@ static void attend_series(float *dst, const float *q, const float *k, const floa
     }
 }
 
-march_value march_ml_forecast_attention(march_value query, march_value key, march_value value,
+march_value augur_forecast_attention(march_value query, march_value key, march_value value,
                                         march_value mask, int64_t series, int64_t across_series) {
     march_f32_slice q = march_f32_arr_borrow(query), k = march_f32_arr_borrow(key);
     march_f32_slice v = march_f32_arr_borrow(value), visible = march_f32_arr_borrow(mask);
@@ -133,7 +133,7 @@ march_value march_ml_forecast_attention(march_value query, march_value key, marc
 }
 
 /* Process CPU time includes work on native BLAS worker threads. */
-double march_ml_forecast_cpu_ms(void) {
+double augur_forecast_cpu_ms(void) {
     clock_t ticks = clock();
     return ticks == (clock_t)-1 ? NAN : (double)ticks * 1000.0 / CLOCKS_PER_SEC;
 }

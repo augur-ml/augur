@@ -18,7 +18,7 @@ import torch
 
 
 def run_forge(*arguments):
-    return subprocess.run(["forge", "--offline", "march_ml.hf", *arguments],
+    return subprocess.run(["forge", "--offline", "augur.hf", *arguments],
                           cwd=PROJECT, text=True, capture_output=True)
 
 

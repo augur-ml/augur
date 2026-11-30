@@ -6,22 +6,22 @@ mod Nn do
   import Fp32Kernels
   import TensorCpu
 
-  extern "march_ml" : Cap(Ffi) do
+  extern "augur" : Cap(Ffi) do
     fn layer_norm_native(x: NativeF32Arr, residual: Option(NativeF32Arr),
                          scale: NativeF32Arr, bias: NativeF32Arr): Result(NativeF32Arr, String)
-      = "march_ml_encoder_layer_norm"
+      = "augur_encoder_layer_norm"
     blocking fn encoder_attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
                                          hidden: Int, heads: Int): Result(NativeF32Arr, String)
-      = "march_ml_encoder_attention"
+      = "augur_encoder_attention"
   end
 
-  extern "march_ml_decoder" : Cap(Ffi) do
+  extern "augur_decoder" : Cap(Ffi) do
     fn rms_norm_native(x: NativeF32Arr, scale: NativeF32Arr, epsilon: Float,
                        groups: Int): Result(NativeF32Arr, String)
-      = "march_ml_decoder_rmsnorm"
+      = "augur_decoder_rmsnorm"
     blocking fn causal_attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
                                         heads: Int, kv_heads: Int, head_width: Int): Result(NativeF32Arr, String)
-      = "march_ml_decoder_attention"
+      = "augur_decoder_attention"
   end
 
   doc """

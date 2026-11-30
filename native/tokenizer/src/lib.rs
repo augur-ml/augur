@@ -33,7 +33,7 @@ extern "C" {
 fn tokenizer_type_id() -> i32 {
     static TYPE_ID: OnceLock<i32> = OnceLock::new();
     *TYPE_ID.get_or_init(|| unsafe {
-        march_resource_type(c"march_ml.HfTokenizer.Tokenizer".as_ptr(), drop_tokenizer)
+        march_resource_type(c"augur.HfTokenizer.Tokenizer".as_ptr(), drop_tokenizer)
     })
 }
 
@@ -150,17 +150,17 @@ fn load_resource(
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_load(data: MarchValue, max_tokens: i64) -> MarchValue {
+extern "C" fn augur_tokenizer_load(data: MarchValue, max_tokens: i64) -> MarchValue {
     load_resource(data, Some(max_tokens), load_json_tokenizer)
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_load_bert_vocab(data: MarchValue, max_tokens: i64) -> MarchValue {
+extern "C" fn augur_tokenizer_load_bert_vocab(data: MarchValue, max_tokens: i64) -> MarchValue {
     load_resource(data, Some(max_tokens), load_bert_vocab)
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_load_raw(data: MarchValue) -> MarchValue {
+extern "C" fn augur_tokenizer_load_raw(data: MarchValue) -> MarchValue {
     load_resource(data, None, load_json_tokenizer)
 }
 
@@ -191,12 +191,12 @@ fn encode(handle: MarchValue, text: MarchValue, add_special_tokens: bool) -> Mar
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_encode(handle: MarchValue, text: MarchValue) -> MarchValue {
+extern "C" fn augur_tokenizer_encode(handle: MarchValue, text: MarchValue) -> MarchValue {
     encode(handle, text, true)
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_encode_pair(
+extern "C" fn augur_tokenizer_encode_pair(
     handle: MarchValue,
     first: MarchValue,
     second: MarchValue,
@@ -224,12 +224,12 @@ extern "C" fn march_ml_tokenizer_encode_pair(
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_encode_raw(handle: MarchValue, text: MarchValue) -> MarchValue {
+extern "C" fn augur_tokenizer_encode_raw(handle: MarchValue, text: MarchValue) -> MarchValue {
     encode(handle, text, false)
 }
 
 #[no_mangle]
-extern "C" fn march_ml_tokenizer_decode(handle: MarchValue, ids: MarchValue) -> MarchValue {
+extern "C" fn augur_tokenizer_decode(handle: MarchValue, ids: MarchValue) -> MarchValue {
     with_tokenizer_text(handle, ids, |tokenizer, ids| {
         let ids = ids
             .split_terminator(',')

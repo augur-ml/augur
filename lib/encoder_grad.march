@@ -7,16 +7,16 @@ mod EncoderGrad do
 
   ptype NativeGradients = NativeGradients(NativeF32Arr, NativeF32Arr, NativeF32Arr)
 
-  extern "march_ml" : Cap(Ffi) do
+  extern "augur" : Cap(Ffi) do
     fn gelu_native(x: NativeF32Arr, upstream: Option(NativeF32Arr)): Result(NativeF32Arr, String)
-      = "march_ml_gelu_with_gradient"
+      = "augur_gelu_with_gradient"
     fn layer_norm_backward_native(x: NativeF32Arr, scale: NativeF32Arr,
                                   upstream: NativeF32Arr): Result(NativeGradients, String)
-      = "march_ml_encoder_layer_norm_backward"
+      = "augur_encoder_layer_norm_backward"
     blocking fn attention_backward_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
                                           hidden: Int, heads: Int,
                                           upstream: NativeF32Arr): Result(NativeGradients, String)
-      = "march_ml_encoder_attention_backward"
+      = "augur_encoder_attention_backward"
   end
 
   doc """Apply exact GELU (`x * Phi(x)`) elementwise to a finite FP32 matrix."""

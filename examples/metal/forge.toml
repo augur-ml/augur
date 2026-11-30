@@ -4,8 +4,8 @@ version = "0.1.0"
 type = "app"
 
 [deps]
-march_ml = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
+augur = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
 tensor_metal = { path = "../../../tensor_metal", grant = ["IO.Foreign"] }
 
 [ffi]
-dependencies = ["march_ml", "blas", "tensor_metal"]
+dependencies = ["augur", "blas", "tensor_metal"]

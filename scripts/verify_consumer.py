@@ -1,4 +1,4 @@
-"""Build a fresh Forge app against a tagged March ML release."""
+"""Build a fresh Forge app against a tagged Augur release."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ import tomllib
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repository", help="Git URL of the March ML package")
+    parser.add_argument("repository", help="Git URL of the Augur package")
     parser.add_argument("tag", help="Release tag, for example v0.1.0")
     parser.add_argument("model_dir", type=Path, help="Downloaded all-MiniLM-L6-v2 checkpoint")
     args = parser.parse_args()
@@ -31,10 +31,10 @@ name = "package_consumer"
 type = "app"
 
 [deps]
-march_ml = {{ git = {json.dumps(args.repository)}, tag = {json.dumps(args.tag)}, grant = ["IO.FileRead", "IO.Foreign"] }}
+augur = {{ git = {json.dumps(args.repository)}, tag = {json.dumps(args.tag)}, grant = ["IO.FileRead", "IO.Foreign"] }}
 
 [ffi]
-dependencies = ["march_ml", "blas"]
+dependencies = ["augur", "blas"]
 """,
             encoding="utf-8",
         )
@@ -43,7 +43,7 @@ dependencies = ["march_ml", "blas"]
         subprocess.run(["forge", "deps"], cwd=project, check=True)
         with (project / "forge.lock").open("rb") as file:
             packages = {entry["name"]: entry for entry in tomllib.load(file)["package"]}
-        for name in ("march_ml", "tensor_cpu", "blas"):
+        for name in ("augur", "tensor_cpu", "blas"):
             if name not in packages or not packages[name].get("commit"):
                 raise RuntimeError(f"forge.lock did not pin a Git commit for {name}")
 

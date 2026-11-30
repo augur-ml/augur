@@ -116,7 +116,7 @@ mod HfCatalog do
   fn find(id: String, variant: Option(String)): Result(Entry, String) do
     let choices = List.filter(entries(), fn entry -> entry.id == id)
     match choices do
-      Nil -> Err("Unsupported Hugging Face model " ++ id ++ ". See forge march_ml.hf --list")
+      Nil -> Err("Unsupported Hugging Face model " ++ id ++ ". See forge augur.hf --list")
       Cons(default_entry, _) ->
         match variant do
           None -> Ok(default_entry)

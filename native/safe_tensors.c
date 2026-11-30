@@ -14,7 +14,7 @@ static march_value safetensors_error(const char *message) {
     return march_err(march_str_new((const uint8_t *)message, strlen(message)));
 }
 
-march_value march_ml_safetensors_header(march_value contents) {
+march_value augur_safetensors_header(march_value contents) {
     march_slice file = march_str_borrow(contents);
     if (file.len < 8) return safetensors_error("missing SafeTensors header length");
 
@@ -38,7 +38,7 @@ static int valid_tensor_range(march_slice file, int64_t offset, int64_t size, in
            (uint64_t)size <= file.len - (size_t)offset && size % width == 0;
 }
 
-march_value march_ml_safetensors_f32(march_value contents, int64_t offset, int64_t size) {
+march_value augur_safetensors_f32(march_value contents, int64_t offset, int64_t size) {
     march_slice file = march_str_borrow(contents);
     if (!valid_tensor_range(file, offset, size, 4)) {
         return safetensors_error("invalid SafeTensors FP32 byte range");
@@ -89,7 +89,7 @@ static uint32_t widen_f16(uint32_t half) {
     return sign | (exponent << 23) | (fraction << 13);
 }
 
-march_value march_ml_safetensors_widen(march_value contents, int64_t offset, int64_t size,
+march_value augur_safetensors_widen(march_value contents, int64_t offset, int64_t size,
                                       int64_t bf16) {
     march_slice file = march_str_borrow(contents);
     if (!valid_tensor_range(file, offset, size, 2)) {

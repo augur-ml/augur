@@ -152,7 +152,7 @@ def main():
         path = output / f"{name}.json"
         path.write_text(json.dumps(prepare(args.cache_dir), allow_nan=False) + "\n", encoding="utf-8")
         if args.verify:
-            command = ["forge", "--offline", "march_ml.forecast", "backtest", str(path),
+            command = ["forge", "--offline", "augur.forecast", "backtest", str(path),
                        "--cache-dir", str(args.model_cache.resolve())]
             text = subprocess.check_output(command, cwd=PROJECT, text=True)
             verify_report(name, json.loads(text))

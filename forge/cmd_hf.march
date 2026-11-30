@@ -5,10 +5,10 @@ mod CmdHf do
   import HfCatalog
 
   pfn usage(): Unit do
-    CompiledTask.say("Usage: forge [--offline] march_ml.hf MODEL_ID INPUT [PASSAGE ...] [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
-    CompiledTask.say("       forge [--offline] march_ml.hf MODEL_ID --input-json FILE [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
-    CompiledTask.say("       forge [--offline] march_ml.hf MODEL_ID --fetch-only [--variant NAME] [--cache-dir DIR]")
-    CompiledTask.say("       forge march_ml.hf --list")
+    CompiledTask.say("Usage: forge [--offline] augur.hf MODEL_ID INPUT [PASSAGE ...] [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge [--offline] augur.hf MODEL_ID --input-json FILE [--max-tokens N] [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge [--offline] augur.hf MODEL_ID --fetch-only [--variant NAME] [--cache-dir DIR]")
+    CompiledTask.say("       forge augur.hf --list")
     CompiledTask.say("ViT takes one local image path as INPUT (JPEG, PNG, WebP, GIF, TIFF, BMP, or HEIC).")
     CompiledTask.say("Chronos-2 needs --input-json with a history, horizon, and optional covariates.")
   end
@@ -22,7 +22,7 @@ mod CmdHf do
       Some("--list") ->
         let rows = List.map(HfCatalog.entries(), fn entry -> entry.id ++ "  " ++ entry.variant)
         CompiledTask.say(String.join(rows, "\n"))
-      Some(raw) -> CompiledTask.run("march_ml.hf", "Hugging Face runner", "hf_runner.march", String.split(raw, "\n"))
+      Some(raw) -> CompiledTask.run("augur.hf", "Hugging Face runner", "hf_runner.march", String.split(raw, "\n"))
     end
   end
 end

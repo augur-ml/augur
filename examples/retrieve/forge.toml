@@ -5,7 +5,7 @@ type = "app"
 entrypoint = "lib/main.march"
 
 [deps]
-march_ml = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
+augur = { path = "../..", grant = ["IO.FileRead", "IO.Foreign"] }
 
 [ffi]
-dependencies = ["march_ml", "blas"]
+dependencies = ["augur", "blas"]

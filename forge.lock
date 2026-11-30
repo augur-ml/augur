@@ -5,7 +5,7 @@
 version = 2
 
 [manifest_hash]
-value = "sha256:b569cdc1138aa9b82a31b34d134dab832fc6a580e3e131d59d31fbae6f8c4891"
+value = "sha256:82a07f1e3ffe77fa78293548b206d62c271ea1ee3fc5aae29b144e603a5d1c25"
 
 [toolchain]
 version = "v0.8.0"
@@ -13,20 +13,20 @@ version = "v0.8.0"
 [[package]]
 name   = "blas"
 version = "0.1.0"
-source = "git:https://github.com/march-language/blas.git"
+source = "git:https://github.com/augur-ml/blas.git"
 commit = "a824840f2cc580fd89bd649896d9625e5a09b9fd"
 hash   = "sha256:14cfe1ecfc34d9b199bab054f57dc9ff51a2f567cdb7ca11d93d059108863a27"
 
 [[package]]
 name   = "tensor_cpu"
-version = "0.1.0"
-source = "git:https://github.com/march-language/tensor_cpu.git"
-commit = "a21deedce4466035d73b692e1eb3e9f13a9bdbae"
-hash   = "sha256:171b8a5eb97a8909bdb71f972f5555534858215d972fc0118cee1fcf964ae639"
+version = "0.1.1"
+source = "git:https://github.com/augur-ml/tensor_cpu.git"
+commit = "6728bb3c54c7817f99e7a998ead1dbb5b3d85682"
+hash   = "sha256:ea3993aa6d7707fcd2206e268571d891a942132be2dfa0fe5202e8ffd5be3205"
 
 [[package]]
 name   = "image_codec"
 version = "0.1.0"
-source = "git:https://github.com/march-language/image_codec.git"
+source = "git:https://github.com/augur-ml/image_codec.git"
 commit = "d5d7391b8267575ca23f810ab8779edd4165f142"
 hash   = "sha256:bf063056007455d345819ce978b87d5d3933f100990427449be587b849fdf350"

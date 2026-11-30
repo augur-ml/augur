@@ -11,10 +11,10 @@ mod Checkpoint do
   type Optimizer = Sgd(Float)
   type State = { step: Int, optimizer: Optimizer, parameters: Map(String, TensorCpu.F32Matrix) }
 
-  extern "march_ml_checkpoint" : Cap(Ffi) do
-    fn format_rate_native(rate: Float): Result(String, String) = "march_ml_checkpoint_format_rate"
+  extern "augur_checkpoint" : Cap(Ffi) do
+    fn format_rate_native(rate: Float): Result(String, String) = "augur_checkpoint_format_rate"
     blocking fn write_native(path: String, header: String, tensors: List(NativeF32Arr)): Result(Bool, String)
-      = "march_ml_checkpoint_write"
+      = "augur_checkpoint_write"
   end
 
   pfn all_finite(data: NativeF32Arr): Bool do

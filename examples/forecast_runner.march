@@ -22,8 +22,8 @@ mod ForecastRunner do
   ptype TimedForecast = {
     forecast: List(ForecastReplay.ReplayPrediction), cpu_ms: Float, elapsed_ms: Int
   }
-  extern "march_ml" : Cap(Ffi) do
-    fn cpu_ms_native(): Float = "march_ml_forecast_cpu_ms"
+  extern "augur" : Cap(Ffi) do
+    fn cpu_ms_native(): Float = "augur_forecast_cpu_ms"
   end
 
   pfn read_json(path: String): Result(JsonValue, String) do
@@ -281,7 +281,7 @@ mod ForecastRunner do
   end
 
   pfn respond(text: String): Unit do
-    Authority.must(println("march_ml.forecast result " ++ Json.to_string(Json.encode_string(text))))
+    Authority.must(println("augur.forecast result " ++ Json.to_string(Json.encode_string(text))))
   end
 
   fn main(): Unit do

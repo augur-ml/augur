@@ -22,7 +22,7 @@ static march_value checkpoint_io_error(const char *operation, int error) {
     return checkpoint_error(message);
 }
 
-march_value march_ml_checkpoint_format_rate(double rate) {
+march_value augur_checkpoint_format_rate(double rate) {
     locale_t numeric_locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
     if (!numeric_locale) return checkpoint_io_error("format checkpoint learning rate", errno);
     locale_t previous = uselocale(numeric_locale);
@@ -103,7 +103,7 @@ static int write_contents(int fd, march_slice header, size_t padding, march_valu
     return 0;
 }
 
-march_value march_ml_checkpoint_write(march_value destination, march_value header_value, march_value tensors) {
+march_value augur_checkpoint_write(march_value destination, march_value header_value, march_value tensors) {
     march_slice path = march_str_borrow(destination);
     march_slice header = march_str_borrow(header_value);
     size_t padding = (8 - header.len % 8) % 8;

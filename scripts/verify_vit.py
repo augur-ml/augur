@@ -91,7 +91,7 @@ def main():
     references = command_json([*reference_command, str(snapshot), *map(str, FIXTURES)])
     for image, reference in zip(FIXTURES, references, strict=True):
         actual = command_json([
-            "forge", "--offline", "march_ml.hf", MODEL, str(image), "--cache-dir", str(cache),
+            "forge", "--offline", "augur.hf", MODEL, str(image), "--cache-dir", str(cache),
         ])
         compare(image, reference, actual, labels)
 

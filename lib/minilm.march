@@ -16,9 +16,9 @@ mod MiniLm do
   opaque type Model = Loaded(Prepared(TensorCpu.F32Matrix))
   opaque type FrozenPrefix = Frozen(Inputs, List(BertEncoder.Layer(TensorCpu.F32Matrix)))
 
-  extern "march_ml" : Cap(Ffi) do
+  extern "augur" : Cap(Ffi) do
     fn minilm_pool_native(x: NativeF32Arr, cls_pooling: Bool): Result(NativeF32Arr, String)
-      = "march_ml_pool"
+      = "augur_pool"
   end
 
   pfn load_encoder(directory: String, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),

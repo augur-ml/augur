@@ -28,7 +28,7 @@ def main():
     if e5:
         if args.binary:
             parser.error("--e5-cache uses the Forge task and cannot be combined with --binary")
-        command = ["forge", "--offline", "march_ml.hf", "intfloat/e5-small-v2",
+        command = ["forge", "--offline", "augur.hf", "intfloat/e5-small-v2",
                    "--cache-dir", str(args.e5_cache.resolve())]
     else:
         command = (

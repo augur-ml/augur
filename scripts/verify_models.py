@@ -1,4 +1,4 @@
-"""Fetch and verify the pinned March ML checkpoints using CPU references."""
+"""Fetch and verify the pinned Augur checkpoints using CPU references."""
 
 import argparse
 import hashlib
@@ -70,7 +70,7 @@ def check_asset(path, expected):
 
 def catalog_entries():
     result = subprocess.check_output(
-        ["forge", "--offline", "march_ml.hf", "--catalog"], cwd=PROJECT, text=True
+        ["forge", "--offline", "augur.hf", "--catalog"], cwd=PROJECT, text=True
     )
     entries = json.loads(result)
     snapshots = {(entry["legacy_dir"], entry["variant"]): entry for entry in entries}
@@ -99,7 +99,7 @@ def verify_offline_task(directory, entry):
         inputs = scratch / "inputs.json"
         inputs.write_text(json.dumps(["An example sentence.\nAnother line."]), encoding="utf-8")
         output = subprocess.check_output(
-            ["forge", "--offline", "march_ml.hf", entry["id"], "--input-json", inputs, "--cache-dir", cache],
+            ["forge", "--offline", "augur.hf", entry["id"], "--input-json", inputs, "--cache-dir", cache],
             cwd=PROJECT, text=True,
         )
         embedding = json.loads(output).get("embedding", [])
@@ -111,7 +111,7 @@ def verify_offline_task(directory, entry):
         env = {**os.environ, "FORGE_OFFLINE": " TrUe ", "PATH": f"{scratch}{os.pathsep}{os.environ['PATH']}"}
         (snapshot / "config.json").unlink()
         missing = subprocess.run(
-            ["forge", "march_ml.hf", entry["id"], "--fetch-only", "--cache-dir", cache],
+            ["forge", "augur.hf", entry["id"], "--fetch-only", "--cache-dir", cache],
             cwd=PROJECT, env=env, text=True, capture_output=True,
         )
         if missing.returncode == 0 or "config.json (missing)" not in missing.stderr:
@@ -127,7 +127,7 @@ def verify(models_dir, llama_server):
         if fetcher is None:
             cache = models_dir / "hf"
             path = subprocess.check_output(
-                ["forge", "march_ml.hf", entry["id"], "--fetch-only", "--cache-dir", cache],
+                ["forge", "augur.hf", entry["id"], "--fetch-only", "--cache-dir", cache],
                 cwd=PROJECT, text=True,
             )
             directory = Path(path.strip())
@@ -143,12 +143,12 @@ def verify(models_dir, llama_server):
     print(f"== {VIT_NAME} (SafeTensors, Candle reference) ==", flush=True)
     hf_cache = models_dir / "hf"
     vit_entry = catalog[VIT_NAME, "safetensors"]
-    run("forge", "march_ml.hf", vit_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
+    run("forge", "augur.hf", vit_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
     run(sys.executable, SCRIPTS / "verify_vit.py", "--cache-dir", hf_cache)
 
     print("== Chronos-2 Small (SafeTensors, upstream CPU reference) ==", flush=True)
     chronos_entry = catalog[CHRONOS_NAME, "safetensors"]
-    run("forge", "march_ml.hf", chronos_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
+    run("forge", "augur.hf", chronos_entry["id"], "--fetch-only", "--cache-dir", hf_cache)
     run("uv", "run", "--python", "3.11", SCRIPTS / "verify_chronos.py", "--cache-dir", hf_cache)
 
     print("== Qwen2.5-0.5B-Instruct (GGUF Q4_0 and Q8_0) ==", flush=True)

@@ -10,9 +10,9 @@ mod SafeTensors do
   opaque type Archive = Archive(String, Int, Map(String, TensorInfo), Map(String, String))
 
   extern "safe_tensors" : Cap(Ffi) do
-    blocking fn safetensors_header_native(contents : String) : Result(String, String) = "march_ml_safetensors_header"
-    blocking fn safetensors_f32_native(contents : String, offset : Int, size : Int) : Result(NativeF32Arr, String) = "march_ml_safetensors_f32"
-    blocking fn safetensors_widen_native(contents : String, offset : Int, size : Int, bf16 : Bool) : Result(NativeF32Arr, String) = "march_ml_safetensors_widen"
+    blocking fn safetensors_header_native(contents : String) : Result(String, String) = "augur_safetensors_header"
+    blocking fn safetensors_f32_native(contents : String, offset : Int, size : Int) : Result(NativeF32Arr, String) = "augur_safetensors_f32"
+    blocking fn safetensors_widen_native(contents : String, offset : Int, size : Int, bf16 : Bool) : Result(NativeF32Arr, String) = "augur_safetensors_widen"
   end
 
   -- The tokenizer checks JSON syntax. Keep the number lexemes so a fractional

@@ -1,15 +1,15 @@
 [package]
-name = "march_ml"
-version = "0.1.0"
+name = "augur"
+version = "0.2.0"
 type = "lib"
 entrypoint = "lib/minilm.march"
 description = "CPU inference for Hugging Face models in March"
 license = "MIT"
 
 [deps]
-blas = { git = "https://github.com/march-language/blas.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
-tensor_cpu = { git = "https://github.com/march-language/tensor_cpu.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
-image_codec = { git = "https://github.com/march-language/image_codec.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.Foreign"] }
+blas = { git = "https://github.com/augur-ml/blas.git", tag = "v0.1.0", grant = ["IO.Foreign"] }
+tensor_cpu = { git = "https://github.com/augur-ml/tensor_cpu.git", tag = "v0.1.1", grant = ["IO.Foreign"] }
+image_codec = { git = "https://github.com/augur-ml/image_codec.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.Foreign"] }
 
 [[ffi]]
 dependencies = ["blas", "image_codec"]
@@ -17,14 +17,14 @@ sources = ["native/safe_tensors.c", "native/checkpoint.c", "native/bert_encoder.
 
 [[ffi.rust]]
 crate = "native/tokenizer"
-lib = "march_ml_tokenizer"
+lib = "augur_tokenizer"
 
 [archive.task.hf]
-command = "march_ml.hf"
+command = "augur.hf"
 module = "forge/cmd_hf.march"
 doc = "Fetch pinned Hugging Face checkpoints and run local inference"
 
 [archive.task.forecast]
-command = "march_ml.forecast"
+command = "augur.forecast"
 module = "forge/cmd_forecast.march"
 doc = "Backtest and predict on a fixed time grid with March forecasting models"

@@ -7,7 +7,7 @@ operator forecast itself. Each point aggregates seven replay windows at one
 
 Generate the replay report using the commands in the repository README, then
 open this notebook with `forge notebook serve examples/scroll/electricity_replay.scrollmd`.
-Cells run from the `march_ml` root, so the report path below is relative to it.
+Cells run from the `augur` root, so the report path below is relative to it.
 
 ```march
 import ScrollTable

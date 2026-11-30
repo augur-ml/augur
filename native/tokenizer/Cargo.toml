@@ -1,5 +1,5 @@
 [package]
-name = "march_ml_tokenizer"
+name = "augur_tokenizer"
 version = "0.1.0"
 edition = "2021"
 publish = false

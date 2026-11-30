@@ -41,10 +41,10 @@ mod Chronos2 do
     ff_scale: NativeF32Arr, expand: NativeF32Arr, project: NativeF32Arr
   }
 
-  extern "march_ml" : Cap(Ffi) do
+  extern "augur" : Cap(Ffi) do
     blocking fn attention_native(q: NativeF32Arr, k: NativeF32Arr, v: NativeF32Arr,
                                  visible: NativeF32Arr, series: Int, across_series: Bool)
-        : Result(NativeF32Arr, String) = "march_ml_forecast_attention"
+        : Result(NativeF32Arr, String) = "augur_forecast_attention"
   end
 
   pfn read_linear(archive: SafeTensors.Archive, name: String, input: Int, output: Int,

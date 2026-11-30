@@ -27,7 +27,7 @@ static int valid_matrix(int64_t len, int64_t width, int max_rows) {
            len % width == 0 && len / width <= max_rows;
 }
 
-march_value march_ml_decoder_gather(march_value ids, march_value embedding_value, int64_t width) {
+march_value augur_decoder_gather(march_value ids, march_value embedding_value, int64_t width) {
     march_f32_slice embedding = march_f32_arr_borrow(embedding_value);
     if (!valid_matrix(embedding.len, width, INT_MAX)) return fail("invalid embedding shape");
     int64_t vocab = embedding.len / width;
@@ -52,7 +52,7 @@ march_value march_ml_decoder_gather(march_value ids, march_value embedding_value
     return march_ok(result);
 }
 
-march_value march_ml_decoder_rope(march_value value, int64_t width, int64_t position,
+march_value augur_decoder_rope(march_value value, int64_t width, int64_t position,
                                double theta, int64_t head_width) {
     march_f32_slice input = march_f32_arr_borrow(value);
     if (head_width < 2 || head_width > MAX_HEAD_WIDTH || head_width % 2 != 0 ||
@@ -98,7 +98,7 @@ march_value march_ml_decoder_rope(march_value value, int64_t width, int64_t posi
     return march_ok(result);
 }
 
-march_value march_ml_decoder_append(march_value prev_value, march_value rows_value, int64_t width) {
+march_value augur_decoder_append(march_value prev_value, march_value rows_value, int64_t width) {
     march_f32_slice prev = {NULL, 0};
     if (prev_value) prev = march_f32_arr_borrow(prev_value);
     march_f32_slice rows = march_f32_arr_borrow(rows_value);
@@ -132,7 +132,7 @@ static void causal_softmax(float *scores, int columns, int visible) {
     memset(scores + visible, 0, (size_t)(columns - visible) * sizeof(*scores));
 }
 
-march_value march_ml_decoder_attention(march_value q_value, march_value k_value, march_value v_value,
+march_value augur_decoder_attention(march_value q_value, march_value k_value, march_value v_value,
                                     int64_t query_heads, int64_t kv_heads, int64_t head_width) {
     if (head_width < 1 || head_width > MAX_HEAD_WIDTH ||
         query_heads < 1 || query_heads > INT_MAX / head_width ||
@@ -190,7 +190,7 @@ march_value march_ml_decoder_attention(march_value q_value, march_value k_value,
     return march_ok(result);
 }
 
-march_value march_ml_decoder_rmsnorm(march_value value, march_value weight_value, double epsilon,
+march_value augur_decoder_rmsnorm(march_value value, march_value weight_value, double epsilon,
                                     int64_t groups) {
     march_f32_slice input = march_f32_arr_borrow(value);
     march_f32_slice weight = march_f32_arr_borrow(weight_value);
@@ -220,7 +220,7 @@ march_value march_ml_decoder_rmsnorm(march_value value, march_value weight_value
     return march_ok(result);
 }
 
-march_value march_ml_decoder_swiglu(march_value gate_value, march_value up_value) {
+march_value augur_decoder_swiglu(march_value gate_value, march_value up_value) {
     march_f32_slice gate = march_f32_arr_borrow(gate_value);
     march_f32_slice up = march_f32_arr_borrow(up_value);
     if (gate.len != up.len) return fail("invalid SwiGLU shape");
@@ -235,7 +235,7 @@ march_value march_ml_decoder_swiglu(march_value gate_value, march_value up_value
     return march_ok(result);
 }
 
-march_value march_ml_decoder_argmax(march_value value, march_value embedding_value, int64_t width) {
+march_value augur_decoder_argmax(march_value value, march_value embedding_value, int64_t width) {
     march_f32_slice input = march_f32_arr_borrow(value);
     march_f32_slice embedding = march_f32_arr_borrow(embedding_value);
     if (!valid_matrix(input.len, width, MAX_TOKENS) || !valid_matrix(embedding.len, width, INT_MAX)) {

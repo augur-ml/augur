@@ -1,6 +1,6 @@
-# March ML
+# Augur
 
-March ML runs local CPU inference, small-model training, and daily forecasting in March. It provides
+Augur runs local CPU inference, small-model training, and daily forecasting in March. It provides
 384-value sentence embeddings from all-MiniLM-L6-v2, BGE Small English v1.5, and E5-small-v2,
 English sentiment classification from DistilBERT SST-2, passage reranking from MS MARCO
 MiniLM-L6-v2, image classification with ViT Base, and greedy text generation with a KV cache from Qwen3-0.6B,
@@ -26,10 +26,10 @@ local files and has no Python dependency. The Rust bridge loads
 ## Run a pinned Hugging Face model
 
 ```sh
-forge march_ml.hf --list
-forge march_ml.hf sentence-transformers/all-MiniLM-L6-v2 --fetch-only
-forge --offline march_ml.hf sentence-transformers/all-MiniLM-L6-v2 "An example sentence."
-forge march_ml.hf Qwen/Qwen2.5-0.5B-Instruct-GGUF "Write a greeting." --variant q8_0 --max-tokens 16
+forge augur.hf --list
+forge augur.hf sentence-transformers/all-MiniLM-L6-v2 --fetch-only
+forge --offline augur.hf sentence-transformers/all-MiniLM-L6-v2 "An example sentence."
+forge augur.hf Qwen/Qwen2.5-0.5B-Instruct-GGUF "Write a greeting." --variant q8_0 --max-tokens 16
 ```
 
 The task selects the embedding, sentiment, image classification, reranking, or generation loader
@@ -63,7 +63,7 @@ corresponding model API. `HuggingFace.prepare` takes the same arguments and
 returns the verified directory. Build callers with the native providers
 below and grant `IO.FileRead`, `IO.FileWrite`, `IO.Process`, `IO.Foreign`,
 and `IO.Foreign.Blocking`. With Forge's declared dependency task discovery,
-run `forge march_ml.hf` directly from an app whose manifest lists `march_ml`
+run `forge augur.hf` directly from an app whose manifest lists `augur`
 under `[deps]`. Keep the native provider opt-ins in the app manifest.
 
 ## Library boundaries
@@ -73,8 +73,8 @@ under `[deps]`. Keep the native provider opt-ins in the app manifest.
 - `blas` owns the platform BLAS binding. `tensor_cpu` builds dense matrix
   operations on that binding.
 - `image_codec` decodes images to RGB and provides bilinear resizing.
-  ViT defines its own input size and normalization in `march_ml`.
-- `march_ml` owns model loaders, tokenization, inference graphs, and private
+  ViT defines its own input size and normalization in `augur`.
+- `augur` owns model loaders, tokenization, inference graphs, and private
   native kernels. `Nn` provides shared CPU operations for dense projections,
   normalization, and attention. `Train` provides linear gradients, mean
   cross-entropy, and SGD on FP32 matrices. `HuggingFace` resolves pinned
@@ -87,10 +87,10 @@ dependency and opts in to the native providers:
 
 ```toml
 [deps]
-march_ml = { git = "https://github.com/march-language/march_ml.git", tag = "v0.1.0", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
+augur = { git = "https://github.com/augur-ml/augur.git", tag = "v0.2.0", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
 
 [ffi]
-dependencies = ["march_ml", "blas", "image_codec"]
+dependencies = ["augur", "blas", "image_codec"]
 ```
 
 Verify a tagged release in an isolated consumer with Python 3.11 or later.
@@ -171,8 +171,8 @@ horizon, stride, history requirement, or candidate methods from March.
 ### Backtest and predict with one Forge task
 
 ```sh
-forge --offline march_ml.forecast backtest backtest.json
-forge --offline march_ml.forecast predict next-forecast.json
+forge --offline augur.forecast backtest backtest.json
+forge --offline augur.forecast predict next-forecast.json
 ```
 
 Use one request format for both commands. `predict` takes one entry in
@@ -238,14 +238,14 @@ the grid operator forecasts archived at the day-ahead cutoff. It uses
 delivery-period future covariates to match the upstream reference replay.
 
 ```sh
-forge march_ml.hf autogluon/chronos-2-small --fetch-only
+forge augur.hf autogluon/chronos-2-small --fetch-only
 uv run --python 3.11 scripts/replay_forecasts.py --fetch --verify
 ```
 
 ### Explore forecasts in Scroll
 
 Install [Scroll](https://github.com/march-language/scroll) and open a notebook
-with `forge notebook serve`. It runs the cells from the `march_ml` root with
+with `forge notebook serve`. It runs the cells from the `augur` root with
 this project's libraries and its pinned toolchain, wherever you start it.
 Select **Restart & Run All** to run every cell.
 
@@ -286,8 +286,8 @@ Select **Restart & Run All** to run every cell.
 ### Run a pinned Chronos-2 Small forecast
 
 ```sh
-forge march_ml.hf autogluon/chronos-2-small --fetch-only
-forge --offline march_ml.hf autogluon/chronos-2-small --input-json forecast.json
+forge augur.hf autogluon/chronos-2-small --fetch-only
+forge --offline augur.hf autogluon/chronos-2-small --input-json forecast.json
 ```
 
 ```json
@@ -470,8 +470,8 @@ returns a mean-pooled, L2-normalized 384-value embedding and truncates at
 512 tokens, including special tokens.
 
 ```sh
-forge march_ml.hf intfloat/e5-small-v2 "query: where is the Eiffel Tower?"
-forge --offline march_ml.hf intfloat/e5-small-v2 "passage: The Eiffel Tower is in Paris."
+forge augur.hf intfloat/e5-small-v2 "query: where is the Eiffel Tower?"
+forge --offline augur.hf intfloat/e5-small-v2 "passage: The Eiffel Tower is in Paris."
 ```
 
 Use `MiniLm.load_e5` to load an E5 checkpoint directory directly. [E5-small-v2 model card](https://huggingface.co/intfloat/e5-small-v2)
@@ -590,8 +590,8 @@ forge run --compiled examples/generate.march -- --gguf \
 ## Classify an image
 
 ```sh
-forge march_ml.hf google/vit-base-patch16-224 --fetch-only
-forge --offline march_ml.hf google/vit-base-patch16-224 /path/to/image.heic
+forge augur.hf google/vit-base-patch16-224 --fetch-only
+forge --offline augur.hf google/vit-base-patch16-224 /path/to/image.heic
 ```
 
 The task accepts JPEG, PNG, WebP, GIF, TIFF, BMP, and HEIC. For animated GIF and WebP,
@@ -651,7 +651,7 @@ logits. The GGUF check compares generated IDs and text with a local, CPU-only
 ```sh
 uv run --python 3.11 scripts/verify_minilm.py .models/all-MiniLM-L6-v2
 uv run --python 3.11 scripts/verify_minilm.py --bge .models/bge-small-en-v1.5
-e5=$(forge march_ml.hf intfloat/e5-small-v2 --fetch-only)
+e5=$(forge augur.hf intfloat/e5-small-v2 --fetch-only)
 uv run --python 3.11 scripts/verify_minilm.py --e5-cache .models/hf "$e5"
 uv run --python 3.11 scripts/verify_distilbert.py .models/distilbert-sst2
 uv run --python 3.11 scripts/verify_reranker.py .models/ms-marco-MiniLM-L6-v2

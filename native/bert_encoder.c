@@ -17,7 +17,7 @@ static march_value fail(const char *message) {
     return march_err(march_str_new((const uint8_t *)message, strlen(message)));
 }
 
-march_value march_ml_encoder_embeddings(march_value ids, march_value segment_ids, march_value word_value,
+march_value augur_encoder_embeddings(march_value ids, march_value segment_ids, march_value word_value,
                                         march_value pos_value, march_value type_value,
                                         int64_t hidden) {
     int tokens = march_list_length(ids);
@@ -64,7 +64,7 @@ march_value march_ml_encoder_embeddings(march_value ids, march_value segment_ids
     return march_ok(result);
 }
 
-march_value march_ml_bias(march_value value, march_value bias_value, int64_t gelu) {
+march_value augur_bias(march_value value, march_value bias_value, int64_t gelu) {
     march_f32_slice input = march_f32_arr_borrow(value);
     march_f32_slice bias = march_f32_arr_borrow(bias_value);
     if (bias.len <= 0 || input.len % bias.len != 0) return fail("invalid bias shape");
@@ -80,7 +80,7 @@ march_value march_ml_bias(march_value value, march_value bias_value, int64_t gel
     return march_ok(result);
 }
 
-march_value march_ml_encoder_layer_norm(march_value value, march_value residual_value,
+march_value augur_encoder_layer_norm(march_value value, march_value residual_value,
                                         march_value scale_value, march_value bias_value) {
     march_f32_slice input = march_f32_arr_borrow(value);
     march_f32_slice residual = {NULL, 0};
@@ -117,7 +117,7 @@ march_value march_ml_encoder_layer_norm(march_value value, march_value residual_
 }
 
 /* Heads share packed token-major matrices. CBLAS consumes each strided view. */
-march_value march_ml_encoder_attention(march_value q_value, march_value k_value, march_value v_value,
+march_value augur_encoder_attention(march_value q_value, march_value k_value, march_value v_value,
                                       int64_t hidden, int64_t heads) {
     march_f32_slice q = march_f32_arr_borrow(q_value);
     march_f32_slice k = march_f32_arr_borrow(k_value);
@@ -163,7 +163,7 @@ march_value march_ml_encoder_attention(march_value q_value, march_value k_value,
     return march_ok(result);
 }
 
-march_value march_ml_pool(march_value value, int64_t cls_pooling) {
+march_value augur_pool(march_value value, int64_t cls_pooling) {
     march_f32_slice input = march_f32_arr_borrow(value);
     if (input.len <= 0 || input.len % MINILM_HIDDEN != 0) return fail("invalid pooling shape");
     float *dst;

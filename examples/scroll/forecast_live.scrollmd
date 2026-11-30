@@ -7,7 +7,7 @@ interval; the table backtests the models on the same rolling windows.
 The data is Prophet's example of daily log page views for a Wikipedia page,
 cached by the replay commands in the repository README. Open this notebook
 with `forge notebook serve examples/scroll/forecast_live.scrollmd`: cells run
-from the `march_ml` root with this project's libraries.
+from the `augur` root with this project's libraries.
 
 ```march
 import ScrollTable

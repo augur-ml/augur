@@ -213,12 +213,12 @@ mod HfRunner do
             Ok("{\"quantiles\":[0.1,0.5,0.9],\"forecast\":[" ++ String.join(rows, ",") ++ "]}")
           _ -> Result.map(predict(model, prepared, args.max_tokens), Json.to_string)
         end
-      _ -> Err("Supply a model ID and input, or a model ID with --fetch-only. See forge march_ml.hf --help")
+      _ -> Err("Supply a model ID and input, or a model ID with --fetch-only. See forge augur.hf --help")
     end
   end
 
   pfn respond(message: String): Unit do
-    Authority.must(println("march_ml.hf result " ++ Json.to_string(Json.encode_string(message))))
+    Authority.must(println("augur.hf result " ++ Json.to_string(Json.encode_string(message))))
   end
 
   fn main(): Unit do

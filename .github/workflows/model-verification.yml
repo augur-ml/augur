@@ -98,10 +98,10 @@ jobs:
             printf 'MARCH_STDLIB=%s\n' "$GITHUB_WORKSPACE/stdlib"
           } >> "$GITHUB_ENV"
 
-      - name: Check out March ML
+      - name: Check out Augur
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: packages/march_ml
+          path: packages/augur
           persist-credentials: false
 
       - name: Check out the BLAS sibling package
@@ -165,18 +165,18 @@ jobs:
           printf 'LLAMA_SERVER=%s\n' "$server" >> "$GITHUB_ENV"
 
       - name: Replay pinned datasets through native March forecasting
-        working-directory: packages/march_ml
+        working-directory: packages/augur
         env:
           OPENBLAS_NUM_THREADS: "2"
           VECLIB_MAXIMUM_THREADS: "2"
         run: |
           cache="$RUNNER_TEMP/march-ml-models"
-          forge march_ml.hf autogluon/chronos-2-small --fetch-only --cache-dir "$cache/hf"
+          forge augur.hf autogluon/chronos-2-small --fetch-only --cache-dir "$cache/hf"
           uv run --python 3.11 scripts/replay_forecasts.py --fetch --verify \
             --cache-dir "$cache/forecast" --model-cache "$cache/hf" --output "$cache/replays"
 
       - name: Verify real checkpoints against CPU references
-        working-directory: packages/march_ml
+        working-directory: packages/augur
         env:
           OPENBLAS_NUM_THREADS: "2"
           VECLIB_MAXIMUM_THREADS: "2"

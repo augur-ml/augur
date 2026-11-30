@@ -16,15 +16,15 @@ mod Gguf do
   opaque type Archive = GgufArchive(String, Map(String, TensorEntry))
   opaque type PackedMatrix = Packed(String, Int, Int, Int, Int)
 
-  extern "march_ml_gguf" : Cap(Ffi) do
-    blocking fn gguf_index_native(data : String) : Result(List(TensorEntry), String) = "march_ml_gguf_index"
-    blocking fn gguf_decode_native(data : String, offset : Int, count : Int, dtype : Int) : Result(NativeF32Arr, String) = "march_ml_gguf_decode"
+  extern "augur_gguf" : Cap(Ffi) do
+    blocking fn gguf_index_native(data : String) : Result(List(TensorEntry), String) = "augur_gguf_index"
+    blocking fn gguf_decode_native(data : String, offset : Int, count : Int, dtype : Int) : Result(NativeF32Arr, String) = "augur_gguf_decode"
     blocking fn gguf_matmul_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
-                                  input : NativeF32Arr) : Result(NativeF32Arr, String) = "march_ml_gguf_matrix_matmul"
+                                  input : NativeF32Arr) : Result(NativeF32Arr, String) = "augur_gguf_matrix_matmul"
     fn gguf_gather_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
-                          ids : List(Int)) : Result(NativeF32Arr, String) = "march_ml_gguf_matrix_gather"
+                          ids : List(Int)) : Result(NativeF32Arr, String) = "augur_gguf_matrix_gather"
     blocking fn gguf_argmax_native(data : String, offset : Int, dtype : Int, rows : Int, cols : Int,
-                                  input : NativeF32Arr) : Result(Int, String) = "march_ml_gguf_matrix_argmax"
+                                  input : NativeF32Arr) : Result(Int, String) = "augur_gguf_matrix_argmax"
   end
 
   pfn index(entries : List(TensorEntry), tensors : Map(String, TensorEntry)) : Map(String, TensorEntry) do
