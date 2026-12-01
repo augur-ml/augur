@@ -147,12 +147,21 @@ General covariates beyond a baseline are out of scope for the first version.
 **Calibration.** Group and per-series scores become p-values by conformal
 prediction over a rolling window of recent scores, with adaptive conformal
 inference (Gibbs and Candès 2021) adjusting the threshold so the realized
-false-alarm rate tracks the configured target as conditions drift. Points
-flagged as anomalous do not update stage-1 state at full weight, and do not
-enter the conformal window.
+false-alarm rate tracks the configured target as conditions drift. *Amended
+during implementation (measured):* every score enters the calibration window,
+flagged or not, but only after a lag (default 120 steps). Excluding flagged
+scores biased calibration (2–6% flags at a 1% target); the lag keeps an
+anomaly from raising its own bar until it has lasted that long. The adaptive
+threshold moves at alpha/20 within [alpha/4, 4·alpha], so a long anomaly cannot
+switch detection off (this gives up the unbounded method's long-run
+guarantee). Model state is what flagged points are kept out of: a flagged
+series coasts, and the group covariance skips steps with a group p-value below
+4·alpha and series that are flagged, stuck or warming up.
 
 **Change detection.** A two-sided CUSUM per series on standardized errors
-catches sustained level shifts that single-point scores miss.
+catches sustained level shifts that single-point scores miss. Its statistic is
+calibrated conformally and counts against the same threshold, so
+autocorrelated errors cannot add an uncalibrated stream of Shift alarms.
 
 **Rules.** Stuck (the same value for a configured number of steps), gap
 (missing steps on the grid), and warm-up (not enough history yet; never
@@ -170,8 +179,8 @@ within a gap, minimum duration).
 ```march
 Detector.new(config) : Detector
 Detector.observe(detector, step, values) : (Detector, Verdict)   -- pure; O(k^2) for k series
-Detector.snapshot(detector) : JsonValue
-Detector.restore(config, json) : Result(Detector, String)
+VigilSnapshot.snapshot(detector) : JsonValue        -- implemented in its own module
+VigilSnapshot.restore(config, json) : Result(Detector, String)
 Detector.replay(config, rows) : List(Verdict)
 ```
 
