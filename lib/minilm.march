@@ -31,8 +31,8 @@ mod MiniLm do
   end
 
   doc """Load MiniLM encoder weights in output-by-input order through a caller-supplied loader."""
-  fn load_prepared(directory: String, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String))
-      : Result(Prepared(w), String) do
+  fn load_prepared(directory: String, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String) needs c)
+      : Result(Prepared(w), String) needs c do
     load_encoder(directory, load_weights, 6, 256, false)
   end
 
@@ -64,8 +64,8 @@ mod MiniLm do
   shared token-by-input activation array and returns one output per weight.
   """
   fn embed_prepared_tokens(model: Prepared(w), ids: List(Int),
-                           project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
-      : Result(NativeF32Arr, String) do
+                           project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String) needs c)
+      : Result(NativeF32Arr, String) needs c do
     match model do
       PreparedModel(inputs, layers) ->
         let? encoded = BertEncoder.encode(inputs.embeddings, ids, layers, project)

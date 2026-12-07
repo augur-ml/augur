@@ -95,8 +95,8 @@ mod ForecastReplay do
   """
   fn run(
     frames: List(ForecastSeries.ForecastFrame), training: List(ForecastSeries.ForecastFrame),
-    predict: (ForecastSeries.ForecastWindow, List(ForecastSeries.ForecastFrame)) -> Result((List(ReplayPrediction), a), String)
-  ): Result(List((ForecastSeries.ForecastOrigin, List(ReplayError), a)), String) do
+    predict: (ForecastSeries.ForecastWindow, List(ForecastSeries.ForecastFrame)) -> Result((List(ReplayPrediction), a), String) needs c
+  ): Result(List((ForecastSeries.ForecastOrigin, List(ReplayError), a)), String) needs c do
     let cutoffs = Set.from_list(List.map(frames, fn frame -> frame.request.origin.cutoff), Map.int_cmp)
     if Set.size(cutoffs) != List.length(frames) do Err("Replay needs distinct evaluation cutoffs") else
       let ordered = List.sort_by(frames, fn (a, b) -> a.request.origin.cutoff < b.request.origin.cutoff)

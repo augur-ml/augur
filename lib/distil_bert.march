@@ -5,7 +5,6 @@ mod DistilBert do
   use BertEncoder
   import HfTokenizer
   import SafeTensors
-  import TensorCpu
 
   type Label = Negative | Positive
   type Prediction = { label: Label, score: Float, negative_logit: Float, positive_logit: Float }

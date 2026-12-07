@@ -17,7 +17,7 @@ model files directly, and needs no Python at run time.
 
 ## Install
 
-You need March 0.8.0 or later, a C compiler and Rust 1.88 or later. On Debian
+You need March 0.9.0 or later, a C compiler and Rust 1.88 or later. On Debian
 and Ubuntu, also install `libopenblas-dev`.
 
 Add Augur to your project's `forge.toml`. It needs these capabilities, and your
@@ -25,7 +25,7 @@ project opts in to the native code Augur and its dependencies build:
 
 ```toml
 [deps]
-augur = { registry = "forge", version = "0.2.1", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
+augur = { registry = "forge", version = "0.2.2", grant = ["IO.FileRead", "IO.FileWrite", "IO.Process", "IO.Foreign", "IO.Foreign.Blocking"] }
 
 [ffi]
 dependencies = ["augur", "blas", "image-codec"]

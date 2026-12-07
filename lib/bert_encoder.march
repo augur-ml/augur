@@ -35,8 +35,8 @@ mod BertEncoder do
       = "augur_encoder_embeddings"
   end
 
-  fn read_linear(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
-                 name: String, input: Int, output: Int): Result(Linear(w), String) do
+  fn read_linear(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String) needs c,
+                 name: String, input: Int, output: Int): Result(Linear(w), String) needs c do
     let? stored = SafeTensors.f32(archive, name ++ ".weight", [output, input])
     let? weight = load_weights(stored, output, input)
     let? bias = SafeTensors.f32(archive, name ++ ".bias", [output])
@@ -74,8 +74,8 @@ mod BertEncoder do
     end
   end
 
-  fn read_minilm(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String),
-                 prefix: String, layer_count: Int, max_tokens: Int): Result((Embeddings, List(Layer(w))), String) do
+  fn read_minilm(archive: SafeTensors.Archive, load_weights: NativeF32Arr -> Int -> Int -> Result(w, String) needs c,
+                 prefix: String, layer_count: Int, max_tokens: Int): Result((Embeddings, List(Layer(w))), String) needs c do
     let? words = SafeTensors.f32(archive, prefix ++ "embeddings.word_embeddings.weight", [30522, 384])
     let? positions = SafeTensors.f32(archive, prefix ++ "embeddings.position_embeddings.weight", [512, 384])
     let? token_types = SafeTensors.f32(archive, prefix ++ "embeddings.token_type_embeddings.weight", [2, 384])
@@ -110,8 +110,8 @@ mod BertEncoder do
     end
   end
 
-  fn project_linear(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String),
-                    x: NativeF32Arr, tokens: Int, layer: Linear(w), gelu: Bool): Result(NativeF32Arr, String) do
+  fn project_linear(project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String) needs c,
+                    x: NativeF32Arr, tokens: Int, layer: Linear(w), gelu: Bool): Result(NativeF32Arr, String) needs c do
     let? result = project(x, tokens, [layer.weight])
     match result do
       Cons(projected, Nil) -> apply_bias(projected, layer.bias, tokens, gelu)
@@ -160,8 +160,8 @@ mod BertEncoder do
   end
 
   fn encode_with_token_types(inputs: Embeddings, ids: List(Int), segment_ids: List(Int), layers: List(Layer(w)),
-                             project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
-      : Result(NativeF32Arr, String) do
+                             project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String) needs c)
+      : Result(NativeF32Arr, String) needs c do
     let tokens = List.length(ids)
     if tokens <= 0 || tokens > inputs.max_tokens do
       Err("expected between 1 and " ++ int_to_string(inputs.max_tokens) ++ " token IDs")
@@ -173,8 +173,8 @@ mod BertEncoder do
   end
 
   fn encode(inputs: Embeddings, ids: List(Int), layers: List(Layer(w)),
-            project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String))
-      : Result(NativeF32Arr, String) do
+            project: NativeF32Arr -> Int -> List(w) -> Result(List(NativeF32Arr), String) needs c)
+      : Result(NativeF32Arr, String) needs c do
     encode_with_token_types(inputs, ids, [], layers, project)
   end
 
