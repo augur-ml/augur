@@ -5,10 +5,10 @@
 version = 2
 
 [manifest_hash]
-value = "sha256:53f028017f97bc1e4cf0ec6c8d40fb9a7aa813424b6960e22ee06d9ce7631763"
+value = "sha256:b48b42b7d285e8ab8c7682c4b031b96b5ec1cac3f4c605383b27c6fec7b94edd"
 
 [toolchain]
-version = "v0.8.0"
+version = "v0.9.0"
 
 [[package]]
 name   = "blas"
